@@ -94,3 +94,64 @@ def answer_language(text: str) -> str:
     if latin:
         return "en"
     return "other"
+
+
+# --------------------------------------------------------------------------- titles
+
+# Titles usually look like "<hook> | <company> <person>" (or "ㅣ"), sometimes with
+# "[person]" in brackets. Names are taken from those parts only.
+# NFKC turns the compatibility jamo "ㅣ" (U+3163) into U+1175, so match both.
+_SEP_RE = re.compile(r"\s*[|\u3163\u1175]\s*")
+_PART_RE = re.compile(r"\s*(?:,|&|·|∙|/|\+|\s+at\s+|\s+x\s+)\s*")
+_BRACKET_RE = re.compile(r"\[([^\]]{2,40})\]")
+_ROLE_WORDS = {
+    # en
+    "ceo", "cto", "coo", "cfo", "cpo", "founder", "co-founder", "cofounder", "director", "partner", "president",
+    "vp", "head", "of", "the", "eo", "ep", "part", "full", "interview", "ft", "feat", "with", "and",
+    # ko
+    "대표", "대표님", "공동대표", "창업자", "공동창업자", "의장", "이사", "부사장", "사장", "회장", "교수", "저자", "작가",
+    "엔지니어", "디자이너", "개발자", "인터뷰", "해설", "시즌", "리얼밸리", "편", "부", "특집", "강연", "토크", "요약",
+}
+_STRIP = "\"'“”‘’!?.…:;()[]{}<>~"
+
+
+def fold(text: str) -> str:
+    """Normalization for case- and space-insensitive matching."""
+    return re.sub(r"\s+", "", normalize(text).lower())
+
+
+def title_names(title: str) -> list[str]:
+    """Person/company-like names in a video title, best effort (for autocomplete)."""
+    title = normalize(title)
+    segs = _SEP_RE.split(title)
+    parts = segs[1:] + _BRACKET_RE.findall(title)
+    out: list[str] = []
+    for seg in parts:
+        seg = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", seg)
+        for part in _PART_RE.split(seg):
+            run: list[str] = []
+            words = [w.strip(_STRIP) for w in part.split()]
+            if len(words) > 5:
+                continue
+            for w in words + [""]:
+                is_role = not w or w.lower() in _ROLE_WORDS or bool(re.search(r"\d", w))
+                if not is_role and _LATIN_RE.match(w) and not _HANGUL_RE.search(w):
+                    if w[0].isupper() or any(c.isupper() for c in w[1:]):
+                        run.append(w)
+                        continue
+                    is_role = True
+                if run:
+                    out.append(" ".join(run))
+                    run = []
+                if is_role:
+                    continue
+                if _HANGUL_RE.search(w):
+                    if len(w) >= 4 and w.endswith("의"):
+                        w = w[:-1]
+                    if 2 <= len(w) <= 8:
+                        out.append(w)
+    seen: list[str] = []
+    for n in out:
+        if len(n) >= 2 and n not in seen:
+            seen.append(n)
+    return seen

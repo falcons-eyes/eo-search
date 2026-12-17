@@ -32,6 +32,9 @@ class Settings:
     # Paths inside the container (mounted volumes).
     data_dir: str = field(default_factory=lambda: os.environ.get("DATA_DIR", "/data"))
     index_dir: str = field(default_factory=lambda: os.environ.get("INDEX_DIR", "/index"))
+    # Writable folder for mutable state (shared answers). Empty = sharing disabled.
+    # Never point this at the (read-only) index folder.
+    state_dir: str = field(default_factory=lambda: os.environ.get("STATE_DIR", ""))
 
     # Embedding model.
     embed_model: str = field(default_factory=lambda: os.environ.get("EMBED_MODEL", "BAAI/bge-m3"))
@@ -50,6 +53,26 @@ class Settings:
     llm_connect_timeout: float = field(default_factory=lambda: _float("LLM_CONNECT_TIMEOUT", 5.0))
     llm_first_token_timeout: float = field(default_factory=lambda: _float("LLM_FIRST_TOKEN_TIMEOUT", 30.0))
     llm_total_timeout: float = field(default_factory=lambda: _float("LLM_TOTAL_TIMEOUT", 120.0))
+    # Sampling. A low temperature keeps Korean answers from drifting into other scripts.
+    llm_temperature: float = field(default_factory=lambda: _float("LLM_TEMPERATURE", 0.3))
+    llm_top_p: float = field(default_factory=lambda: _float("LLM_TOP_P", 0.8))
+    # Short auxiliary calls (seconds). 0 disables the feature.
+    rewrite_timeout: float = field(default_factory=lambda: _float("LLM_REWRITE_TIMEOUT", 3.0))
+    followups_timeout: float = field(default_factory=lambda: _float("LLM_FOLLOWUPS_TIMEOUT", 4.0))
+    repair_timeout: float = field(default_factory=lambda: _float("LLM_REPAIR_TIMEOUT", 2.5))
+    followups_enabled: bool = field(default_factory=lambda: _bool("FOLLOWUPS", True))
+
+    # Optional cross-encoder rerank of the top fused candidates (CPU-heavy, see README).
+    rerank: bool = field(default_factory=lambda: _bool("RERANK", False))
+    rerank_model: str = field(default_factory=lambda: os.environ.get("RERANK_MODEL", "BAAI/bge-reranker-v2-m3"))
+    rerank_top_n: int = field(default_factory=lambda: _int("RERANK_TOP_N", 30))
+    rerank_max_len: int = field(default_factory=lambda: _int("RERANK_MAX_LEN", 320))
+
+    # Answers: in-memory cache for repeated questions, and share links kept on disk.
+    answer_cache_ttl: float = field(default_factory=lambda: _float("ANSWER_CACHE_TTL", 900.0))
+    answer_cache_size: int = field(default_factory=lambda: _int("ANSWER_CACHE_SIZE", 256))
+    share_days: int = field(default_factory=lambda: _int("SHARE_DAYS", 30))
+    share_max_rows: int = field(default_factory=lambda: _int("SHARE_MAX_ROWS", 200000))
 
     # HTTP.
     allowed_origins: tuple[str, ...] = field(
@@ -57,9 +80,29 @@ class Settings:
             o.strip().rstrip("/") for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()
         )
     )
-    trust_cf_header: bool = field(default_factory=lambda: _bool("TRUST_CF_CONNECTING_IP", True))
+    # Use CF-Connecting-IP as the client IP. Off by default: turn it on only when every
+    # request arrives through Cloudflare (e.g. a tunnel connector).
+    trust_cf_header: bool = field(default_factory=lambda: _bool("TRUST_CF_CONNECTING_IP", False))
+    # Peers whose CF-Connecting-IP header is believed: "private" (loopback and private
+    # networks, e.g. a tunnel container on the compose network), "*" (any), or a
+    # comma-separated list of CIDRs.
+    trusted_proxies: tuple[str, ...] = field(
+        default_factory=lambda: tuple(
+            x.strip() for x in os.environ.get("TRUSTED_PROXIES", "private").split(",") if x.strip()
+        )
+    )
     rate_ask_per_min: int = field(default_factory=lambda: _int("RATE_ASK_PER_MIN", 10))
     rate_search_per_min: int = field(default_factory=lambda: _int("RATE_SEARCH_PER_MIN", 60))
+    # Ceiling on /api/ask across all clients (protects the shared LLM).
+    rate_ask_global_per_min: int = field(default_factory=lambda: _int("RATE_ASK_GLOBAL_PER_MIN", 120))
+    # Max (bucket, client) entries kept by the in-memory limiter (oldest evicted).
+    rate_max_keys: int = field(default_factory=lambda: _int("RATE_MAX_KEYS", 100000))
+    # Other GET endpoints (meta, videos, answers), one bucket per endpoint family.
+    rate_get_per_min: int = field(default_factory=lambda: _int("RATE_GET_PER_MIN", 60))
+    # Autocomplete fires while typing, so it gets its own, larger bucket.
+    rate_suggest_per_min: int = field(default_factory=lambda: _int("RATE_SUGGEST_PER_MIN", 120))
+    # POST body cap. 16 KB leaves room for `history` (2 turns of up to 500 + 1,500 chars).
+    max_body: int = field(default_factory=lambda: _int("MAX_BODY_BYTES", 16384))
 
 
 def get_settings() -> Settings:

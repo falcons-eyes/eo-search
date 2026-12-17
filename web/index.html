@@ -4,98 +4,143 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <!-- connect-src is rewritten at deploy time by .github/workflows/pages.yml to 'self' + the API origin. -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' http://localhost:*; frame-src https://www.youtube-nocookie.com; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; manifest-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: https://i.ytimg.com; font-src 'self'; connect-src 'self' http://localhost:*; frame-src https://www.youtube-nocookie.com; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; manifest-src 'self'">
   <meta name="referrer" content="strict-origin-when-cross-origin">
   <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#17332c">
-  <title>eo-search · EO 인터뷰 색인</title>
+  <meta name="theme-color" content="#1b1f23">
+  <title>eo-search · EO 창업가 인터뷰 검색</title>
   <meta name="description" content="EO 창업가 인터뷰 영상을 자연어로 검색하고, 답의 근거가 된 장면을 바로 재생합니다.">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/pretendard-bold-ksx1001.woff" as="font" type="font/woff" crossorigin>
   <link rel="stylesheet" href="styles.css">
   <script src="config.js"></script>
   <script type="module" src="app.js"></script>
 </head>
-<body>
-  <div class="mock-banner" id="mock-banner" hidden>
-    <p data-i18n="mockBanner">샘플 모드 · 지어낸 예시 데이터로 동작합니다</p>
+<body data-view="home">
+  <a class="skip" href="#main" data-i18n="skip">본문으로 건너뛰기</a>
+  <a class="skip skip-player" href="#rail" data-i18n="skipPlayer">재생기로 건너뛰기</a>
+
+  <div class="mock-banner" id="mock-banner" role="region" aria-labelledby="mock-banner-t" hidden>
+    <p id="mock-banner-t" data-i18n="mockBanner">샘플 모드 · 지어낸 예시 데이터로 동작합니다</p>
   </div>
 
-  <header class="cabinet">
-    <div class="cabinet-top">
-      <a class="label-plate" href="./" aria-label="eo-search">
-        <span class="label-card">
-          <span class="label-name">eo-search</span>
-          <span class="label-sub" data-i18n="brandSub">EO 인터뷰 색인</span>
-        </span>
-      </a>
-      <div class="lang" role="group" aria-label="Language">
-        <button type="button" class="lang-btn" data-lang="ko" lang="ko" aria-pressed="true">한국어</button>
-        <button type="button" class="lang-btn" data-lang="en" lang="en" aria-pressed="false">EN</button>
+  <header class="band">
+    <div class="band-inner">
+      <div class="band-bar">
+        <a class="brand" href="./">
+          <svg class="brand-mark" viewBox="0 0 40 24" aria-hidden="true" focusable="false">
+            <path class="bm-ko" d="M2 12h18"/>
+            <path class="bm-en" d="M20 12h18"/>
+            <circle cx="20" cy="12" r="7.5"/>
+          </svg>
+          <span class="brand-name">eo-search</span>
+          <span class="brand-sub" data-i18n="brandSub">EO 인터뷰 검색</span>
+        </a>
+        <div class="band-tools">
+          <button type="button" class="tool-btn" id="keys-open" aria-keyshortcuts="Shift+/" data-i18n-label="shortcuts" aria-label="단축키">
+            <svg viewBox="0 0 24 24" class="icon" aria-hidden="true" focusable="false"><path d="M3 7h18v10H3z"/><path d="M7 10h.01M11 10h.01M15 10h.01M8 14h8"/></svg>
+          </button>
+          <div class="lang" role="group" aria-label="Language / 언어">
+            <button type="button" class="lang-btn" data-lang="ko" lang="ko" aria-pressed="true">한국어</button>
+            <button type="button" class="lang-btn" data-lang="en" lang="en" aria-pressed="false">EN</button>
+          </div>
+        </div>
       </div>
-    </div>
 
-    <div class="query-block">
-      <h1 class="headline" data-i18n="headline">창업가가 직접 한 말에서 답을 찾습니다</h1>
-      <p class="lede" data-i18n="lede">EO 인터뷰 영상의 자막을 뒤져 질문에 답하고, 그 말이 나온 장면을 바로 틀어 드립니다.</p>
+      <div class="band-hero">
+        <h1 class="headline" data-i18n="headline">창업가가 직접 한 말에서 답을 찾습니다</h1>
+        <p class="lede" data-i18n="lede">EO 인터뷰 자막에서 근거가 되는 장면을 찾아 답하고, 그 장면을 바로 틀어 드립니다.</p>
+      </div>
 
       <form class="search" id="search-form" role="search" novalidate>
-        <div class="query-card">
-          <label class="sr-only" for="q" data-i18n="queryLabel">질문</label>
-          <textarea id="q" name="q" rows="1" maxlength="500" required autocomplete="off" spellcheck="false"
-            data-i18n-placeholder="placeholder" placeholder="예: 첫 고객 100명은 어떻게 모았나요?"></textarea>
-          <button type="submit" class="go" id="go">
-            <span class="go-label" data-i18n="submit">찾기</span>
-          </button>
+        <div class="field">
+          <label class="sr-only" for="q" data-i18n="queryLabel">질문 또는 검색어</label>
+          <svg viewBox="0 0 24 24" class="icon field-icon" aria-hidden="true" focusable="false"><path d="M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13z"/><path d="M20 20l-4.8-4.8"/></svg>
+          <input id="q" name="q" type="text" maxlength="500" required autocomplete="off" spellcheck="false" enterkeyhint="search"
+            aria-keyshortcuts="/" placeholder="예: 첫 고객 100명은 어떻게 모았나요?">
+          <button type="submit" class="go" id="go"><span class="go-label" data-i18n="submitAsk">답변 받기</span></button>
+          <ul class="suggest" id="suggest" role="listbox" data-i18n-label="suggestLabel" aria-label="자동완성" hidden></ul>
         </div>
 
-        <div class="controls">
-          <fieldset class="seg" id="mode-group">
+        <div class="filters">
+          <fieldset class="seg seg-mode">
             <legend class="sr-only" data-i18n="modeLegend">결과 형식</legend>
-            <label><input type="radio" name="mode" value="ask" checked><span data-i18n="modeAsk">답변 받기</span></label>
+            <label><input type="radio" name="mode" value="ask" checked><span data-i18n="modeAsk">답변</span></label>
             <label><input type="radio" name="mode" value="search"><span data-i18n="modeSearch">검색만</span></label>
           </fieldset>
-          <fieldset class="seg" id="channel-group">
+          <fieldset class="seg seg-channel">
             <legend class="sr-only" data-i18n="channelLegend">채널</legend>
-            <label><input type="radio" name="channel" value="all" checked><span data-i18n="chAll">전체 채널</span></label>
-            <label><input type="radio" name="channel" value="ko"><span data-i18n="chKo">EO Korea</span></label>
-            <label><input type="radio" name="channel" value="en"><span data-i18n="chEn">EO (영어)</span></label>
+            <label><input type="radio" name="channel" value="all" checked><span data-i18n="chAll">전체</span></label>
+            <label class="ch-ko"><input type="radio" name="channel" value="ko"><span><span class="line-dot" aria-hidden="true"></span><span data-i18n="chKo">EO Korea</span></span></label>
+            <label class="ch-en"><input type="radio" name="channel" value="en"><span><span class="line-dot" aria-hidden="true"></span><span data-i18n="chEn">EO</span></span></label>
           </fieldset>
+          <fieldset class="period needs-v2">
+            <legend class="period-legend" data-i18n="periodLegend">기간</legend>
+            <label class="sr-only" for="from" data-i18n="periodFrom">시작 연도</label>
+            <select id="from" name="from"><option value="">처음부터</option></select>
+            <span class="period-dash" aria-hidden="true">–</span>
+            <label class="sr-only" for="to" data-i18n="periodTo">끝 연도</label>
+            <select id="to" name="to"><option value="">지금까지</option></select>
+          </fieldset>
+          <div class="sort needs-v2 needs-search">
+            <label for="sort" class="sort-label" data-i18n="sortLabel">정렬</label>
+            <select id="sort" name="sort"><option value="relevance">관련도순</option></select>
+          </div>
         </div>
       </form>
 
-      <div class="specimen" aria-hidden="true">
-        <div class="spec-card spec-back"></div>
-        <div class="spec-card spec-front">
-          <span class="spec-tab">1</span>
-          <span class="spec-call"><span>EO·KR</span><span>12:03–13:01</span></span>
-          <span class="spec-screen"><svg viewBox="0 0 24 24" class="icon icon-play" focusable="false"><path d="M7 4.5v15l12-7.5z"/></svg></span>
-          <span class="spec-lines"></span>
-          <span class="spec-hole"></span>
-        </div>
-        <span class="spec-cite">[1]</span>
-      </div>
-
-      <div class="examples" id="examples">
+      <div class="examples">
         <p class="examples-label" id="examples-label" data-i18n="examplesLabel">이렇게 물어보세요</p>
         <ul class="examples-list" id="examples-list" aria-labelledby="examples-label"></ul>
       </div>
     </div>
   </header>
 
-  <main class="desk" id="desk" tabindex="-1">
-    <p class="sr-only" role="status" aria-live="polite" id="status"></p>
-    <div class="results" id="results" data-state="idle"></div>
+  <main id="main" tabindex="-1">
+    <div class="layout">
+      <div class="content" id="content"></div>
+      <aside class="rail" id="rail" hidden></aside>
+    </div>
   </main>
 
   <footer class="colophon">
-    <p data-i18n="asrNote">자막은 자동 음성 인식(ASR)으로 만들어 오류가 있을 수 있습니다.</p>
-    <p>
-      <span data-i18n="rights">영상의 권리는 EO에 있으며, 이 도구는 비공식 검색 도구입니다.</span>
-      <a href="https://www.youtube.com/@eo_korea" rel="noopener noreferrer" target="_blank" data-i18n="linkKo">EO Korea 채널</a>
-      <span aria-hidden="true">·</span>
-      <a href="https://www.youtube.com/@eoglobal" rel="noopener noreferrer" target="_blank" data-i18n="linkEn">EO 채널</a>
-    </p>
-    <p class="stats" id="stats" hidden></p>
+    <div class="colophon-inner">
+      <p data-i18n="asrNote">자막은 자동 음성 인식(ASR)으로 만들어 오류가 있을 수 있습니다.</p>
+      <p>
+        <span data-i18n="rights">영상의 권리는 EO에 있으며, eo-search는 비공식 검색 도구입니다.</span>
+        <a href="https://www.youtube.com/@eo_korea" rel="noopener noreferrer" target="_blank" data-i18n="linkKo">EO Korea 채널</a>
+        <span aria-hidden="true">·</span>
+        <a href="https://www.youtube.com/@eoglobal" rel="noopener noreferrer" target="_blank" data-i18n="linkEn">EO 채널</a>
+      </p>
+      <p class="stats tnum" id="stats" hidden></p>
+    </div>
   </footer>
+
+  <p class="sr-only" role="status" aria-live="polite" id="status"></p>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <div class="peek" id="peek" aria-hidden="true" hidden></div>
+
+  <dialog class="keys" id="keys" aria-labelledby="keys-h">
+    <div class="keys-head">
+      <h2 id="keys-h" data-i18n="shortcutsTitle">키보드 단축키</h2>
+      <button type="button" class="tool-btn" id="keys-close" data-i18n-label="close" aria-label="닫기">
+        <svg viewBox="0 0 24 24" class="icon" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <dl class="keys-list">
+      <div><dt><kbd>/</kbd></dt><dd data-i18n="keyFocus">검색창으로 이동</dd></div>
+      <div><dt><kbd>Enter</kbd></dt><dd data-i18n="keyEnter">질문 보내기</dd></div>
+      <div><dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd data-i18n="keyArrows">자동완성 후보 이동</dd></div>
+      <div><dt><kbd>J</kbd></dt><dd data-i18n="keyNext">다음 근거 장면 재생</dd></div>
+      <div><dt><kbd>K</kbd></dt><dd data-i18n="keyPrev">이전 근거 장면 재생</dd></div>
+      <div><dt><kbd>Esc</kbd></dt><dd data-i18n="keyEsc">자동완성·재생기·창 닫기</dd></div>
+      <div><dt><kbd>?</kbd></dt><dd data-i18n="keyHelp">이 도움말 열기</dd></div>
+    </dl>
+    <p class="keys-toggle">
+      <input type="checkbox" id="keys-single" checked>
+      <label for="keys-single" data-i18n="keysSingle">한 글자 단축키(/ ? J K) 사용</label>
+    </p>
+    <p class="keys-hint" data-i18n="keysSingleHint">끄면 음성 입력이나 화면 낭독기 단축키와 겹치지 않아요. Enter·Esc·방향키는 그대로 작동해요.</p>
+  </dialog>
 </body>
 </html>
