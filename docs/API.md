@@ -195,3 +195,105 @@ SSE 이벤트는 다음 순서로 온다. 클라이언트는 모르는 이벤트
 ```
 
 `type`은 `name`(인물·회사 이름, 최대 3개이며 `videos`는 그 이름이 나온 영상 수) 또는 `video`다.
+
+---
+
+# v3 추가 사항
+
+v3도 **추가만** 한다. v2 클라이언트는 그대로 동작해야 한다.
+
+## 공통 (v3)
+
+- 새 오류 코드: `busy`(503, LLM 대기열이 가득 참. `Retry-After` 헤더 포함), `unavailable`(503, 색인 준비 전).
+- 모든 응답에 `X-Request-Id` 헤더를 붙인다(CORS로 노출). 오류 응답 본문에도 `"request_id"`를 넣는다.
+
+## 페이지네이션 (v3)
+
+목록형 응답은 같은 모양의 페이지 정보를 준다.
+
+```json
+{"total": 137, "total_capped": false, "offset": 20, "next_offset": 40, "has_more": true}
+```
+
+- `next_offset`은 다음 페이지의 `offset`이다. 마지막 페이지면 `null`이고 `has_more`는 `false`다.
+- `total_capped`가 `true`이면 `total`은 후보 상한에서 잘린 값이다("200개 이상").
+
+### GET /api/search (v3)
+
+- 후보 상한을 200으로 늘린다. `offset`은 0~190, `k`는 1~30이다. 날짜순 정렬도 관련도 상위 200개 안에서 한다.
+- `group=video`이면 `offset`은 0~90이고, `total`은 후보 안의 서로 다른 영상 수다.
+- 응답에 위 페이지 정보(`total`, `total_capped`, `offset`, `next_offset`)를 더한다. `has_more`는 그대로 둔다.
+
+### GET /api/videos (v3)
+
+- `limit`은 1~60이다. 응답에 `offset`, `next_offset`, `has_more`를 더한다(`total`은 v2부터 있다).
+
+## 대화 스레드 (v3)
+
+후속 질문으로 이어진 답변은 서버에서 하나의 대화로 묶는다.
+
+- `history`의 마지막 `answer_id`가 새 답변의 부모(`parent_id`)가 된다. 서버가 저장한 답변만 부모가 될 수 있다.
+- 프롬프트 문맥으로는 지금처럼 최근 2턴만 쓴다. `history`는 최대 2개 그대로다.
+
+### GET /api/answers/{answer_id} (v3)
+
+응답에 `"turn": 1`(대화 안에서 몇 번째 질문인지, 1부터)과 `"quality": "ok" | "partial" | "unverified" | null`을 더한다.
+`quality`는 답변을 만들 때 보낸 `event: quality` 값이다. 이 필드가 생기기 전에 저장된 답변은 `null`이다.
+`parent_id`는 주지 않는다. 답변 하나의 링크로는 그 답변만 보이고, 앞선 질문은 `/api/threads/{id}`로 공유할 때만 보인다.
+
+### GET /api/threads/{answer_id} (v3)
+
+`answer_id`에서 부모를 따라 올라가 대화 전체를 돌려준다. 오래된 턴부터, 최대 10턴이다.
+중간 턴이 만료되었으면 거기서 끊고 `truncated: true`를 준다.
+
+```json
+{"thread_id": "<맨 처음 answer_id>", "truncated": false,
+ "turns": [AnswerRecord, ...]}
+```
+
+`AnswerRecord`는 `GET /api/answers/{id}` 응답과 같은 모양이다(`parent_id` 없음, 순서가 곧 연결이다). 없으면 `404 not_found`.
+
+## POST /api/ask (v3)
+
+새 SSE 이벤트와 필드(클라이언트는 모르는 것을 무시한다):
+
+- `event: status` / `data: {"stage": "rewriting" | "searching" | "generating"}`: 진행 단계. 0번 이상 온다.
+- 주석 줄 `: ping`을 약 10초마다 보낸다(연결 유지). SSE 규격상 클라이언트는 무시한다.
+- `done`에 `"parent_id": "…" | null`을 더한다.
+- `event: error`의 `code`에 `busy`가 더해진다. 이때 `data`에 `"retry_after": 초`가 있다.
+  출처(`sources`)를 이미 보낸 뒤 LLM이 실패하면 `error`가 오고, 클라이언트는 받은 출처를 그대로 보여 준다.
+- 클라이언트가 연결을 끊으면 서버는 LLM 생성을 멈춘다.
+- 한 클라이언트가 동시에 진행할 수 있는 답변은 2개(`ASK_MAX_INFLIGHT_PER_CLIENT`)다. 넘으면 스트림을 열기 전에
+  `429 rate_limited`와 짧은 `Retry-After`를 준다. 검색(`/api/search`, `/api/videos/{id}/moments`)도 같은 방식으로 4개까지다.
+- `event: quality` / `data: {"quality": "ok" | "partial" | "no_evidence" | "unverified", "flags": [...]}`:
+  답변 검증 결과. `followups` 앞에 0~1번 온다. `no_evidence`면 저장하지 않고(`answer_id`는 `null`) 후속 질문도 없다.
+  `unverified`는 인용이 없거나 대부분 빠졌거나 원문을 길게 옮겼거나 언어가 맞지 않는 답이다. 화면에는 보여 주되 "출처를 확인해 주세요"
+  같은 안내를 붙일 수 있다. 클라이언트는 모르는 플래그를 무시한다.
+
+## GET /api/ready (v3)
+
+준비 상태 점검용이다. 루프백(컨테이너 헬스체크)은 제한하지 않고, 그 밖의 요청은 분당 30회(`RATE_READY_PER_MIN`)로 제한한다.
+색인·저장소 점검 결과는 2초 동안 재사용한다. 내부 주소나 모델 이름은 넣지 않는다.
+
+```json
+{"ok": true, "index": true, "store": true, "llm": "ok"}
+```
+
+`llm`은 `ok` | `down`이다(`down`은 LLM이 설정되지 않았거나 회로 차단기가 열린 상태). 대기열이 붐비는지는 드러내지 않는다.
+색인이나 저장소가 준비되지 않았으면 `503`과 `"ok": false`를 준다.
+`llm`이 `down`이어도 검색은 되므로 `ok`는 `true`일 수 있다.
+
+## 서버 구현 메모 (v3)
+
+규격 범위 안에서 서버가 정한 세부 사항이다. 클라이언트는 이 내용에 기대지 않아도 된다.
+
+- `status` 순서: `rewriting`(이력이 있을 때, 그리고 영어 질문의 교차 언어 검색어 확장을 할 때)과 `searching`은 `meta`보다 먼저 온다. `generating`은 `sources` 뒤, LLM 자리를 얻은 다음에 온다. 캐시 응답에는 `status`가 없다.
+- SSE `error`의 `data`에는 `request_id`가 있다. 회로 차단기가 열려 LLM을 부르지 않은 경우 `llm_unavailable`에도 `retry_after`가 붙는다.
+- `busy`(503)는 검색 대기열이 가득 찬 경우에도 `/api/search`, `/api/videos/{id}/moments`에서 올 수 있다.
+- `/api/ready`에는 `"search": "ok" | "degraded"`가 더 있다. `degraded`는 의미 검색이 실패해 어휘 검색만 쓰는 상태다.
+- 스레드: 10턴보다 길 때도 최근 10턴만 주고 `truncated: true`다. 이때와 중간 턴이 만료된 때의 `thread_id`는 돌려준 턴 중 가장 오래된 것의 `answer_id`다. `/api/threads`는 `/api/answers`와 같은 요청 수 제한 묶음을 쓴다.
+- `group=video`의 `total_capped`는 후보 200개 밖에 후보가 더 있을 때 `true`다. `/api/videos`의 `total_capped`는 늘 `false`다.
+- `done.parent_id`는 답변이 저장된 경우(`answer_id`가 `null`이 아님)에만 값이 있다.
+- 색인이 아직 올라오지 않았으면 검색·답변·영상 API는 `503 unavailable`과 `Retry-After`를 준다.
+- 캐시에서 다시 보낸 답변의 `answer_id`는 처음 저장에 성공했을 때만 값이 있다. 검색 일부가 실패했거나(`search: degraded`)
+  필요한 검색어 확장을 하지 못한 답변은 캐시하지 않는다.

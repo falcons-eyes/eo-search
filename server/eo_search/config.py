@@ -53,6 +53,23 @@ class Settings:
     llm_connect_timeout: float = field(default_factory=lambda: _float("LLM_CONNECT_TIMEOUT", 5.0))
     llm_first_token_timeout: float = field(default_factory=lambda: _float("LLM_FIRST_TOKEN_TIMEOUT", 30.0))
     llm_total_timeout: float = field(default_factory=lambda: _float("LLM_TOTAL_TIMEOUT", 120.0))
+    # Longest silence between two streamed chunks once the answer has started.
+    llm_read_timeout: float = field(default_factory=lambda: _float("LLM_READ_TIMEOUT", 30.0))
+    # Retries of a failed answer call that has not streamed anything yet (fast failures only:
+    # connection refused/reset, 429/5xx). 0 disables.
+    llm_retries: int = field(default_factory=lambda: _int("LLM_RETRIES", 1))
+    llm_retry_backoff: float = field(default_factory=lambda: _float("LLM_RETRY_BACKOFF", 0.5))
+    # Circuit breaker: open after this many consecutive upstream failures, probe again after
+    # LLM_BREAKER_RESET seconds.
+    llm_breaker_failures: int = field(default_factory=lambda: _int("LLM_BREAKER_FAILURES", 5))
+    llm_breaker_reset: float = field(default_factory=lambda: _float("LLM_BREAKER_RESET", 30.0))
+    # Answers waiting for an LLM slot beyond this many are refused at once with `busy`.
+    llm_max_queue: int = field(default_factory=lambda: _int("LLM_MAX_QUEUE", 12))
+    # Starting guess (seconds) of how long an answer holds an LLM slot, for the wait
+    # estimate before real timings exist. 0 = no estimate until the first answers finish.
+    llm_expected_answer_seconds: float = field(default_factory=lambda: _float("LLM_EXPECTED_ANSWER_SECONDS", 8.0))
+    # Optional calls (query rewrite, follow-up questions) wait at most this long for a slot.
+    llm_aux_queue_timeout: float = field(default_factory=lambda: _float("LLM_AUX_QUEUE_TIMEOUT", 2.0))
     # Sampling. A low temperature keeps Korean answers from drifting into other scripts.
     llm_temperature: float = field(default_factory=lambda: _float("LLM_TEMPERATURE", 0.3))
     llm_top_p: float = field(default_factory=lambda: _float("LLM_TOP_P", 0.8))
@@ -60,6 +77,14 @@ class Settings:
     rewrite_timeout: float = field(default_factory=lambda: _float("LLM_REWRITE_TIMEOUT", 3.0))
     followups_timeout: float = field(default_factory=lambda: _float("LLM_FOLLOWUPS_TIMEOUT", 4.0))
     repair_timeout: float = field(default_factory=lambda: _float("LLM_REPAIR_TIMEOUT", 2.5))
+    # Cross-lingual query expansion (key terms in the other corpus language) for questions in
+    # these languages, e.g. Korean terms for an English question about a Korean company.
+    expand_timeout: float = field(default_factory=lambda: _float("LLM_EXPAND_TIMEOUT", 3.0))
+    expand_langs: tuple[str, ...] = field(
+        default_factory=lambda: tuple(
+            x.strip() for x in os.environ.get("EXPAND_LANGS", "en").split(",") if x.strip()
+        )
+    )
     followups_enabled: bool = field(default_factory=lambda: _bool("FOLLOWUPS", True))
 
     # Optional cross-encoder rerank of the top fused candidates (CPU-heavy, see README).
@@ -101,8 +126,24 @@ class Settings:
     rate_get_per_min: int = field(default_factory=lambda: _int("RATE_GET_PER_MIN", 60))
     # Autocomplete fires while typing, so it gets its own, larger bucket.
     rate_suggest_per_min: int = field(default_factory=lambda: _int("RATE_SUGGEST_PER_MIN", 120))
+    # /api/ready for anyone but loopback (the container healthcheck is not limited).
+    rate_ready_per_min: int = field(default_factory=lambda: _int("RATE_READY_PER_MIN", 30))
+    # Fair share: requests one client key may have in progress at once (429 above that).
+    ask_max_inflight_per_client: int = field(default_factory=lambda: _int("ASK_MAX_INFLIGHT_PER_CLIENT", 2))
+    search_max_inflight_per_client: int = field(
+        default_factory=lambda: _int("SEARCH_MAX_INFLIGHT_PER_CLIENT", 4))
     # POST body cap. 16 KB leaves room for `history` (2 turns of up to 500 + 1,500 chars).
     max_body: int = field(default_factory=lambda: _int("MAX_BODY_BYTES", 16384))
+    # SSE keep-alive comment (": ping") after this many idle seconds.
+    sse_ping_interval: float = field(default_factory=lambda: _float("SSE_PING_INTERVAL", 10.0))
+
+    # Search admission: queries run in worker threads, at most this many at once; more wait
+    # in a bounded queue and get `busy` (503) when it is full or they waited too long.
+    search_concurrency: int = field(default_factory=lambda: _int("SEARCH_CONCURRENCY", 8))
+    search_max_queue: int = field(default_factory=lambda: _int("SEARCH_MAX_QUEUE", 64))
+    search_queue_timeout: float = field(default_factory=lambda: _float("SEARCH_QUEUE_TIMEOUT", 15.0))
+    # Seconds between purges of expired shared answers.
+    store_purge_interval: float = field(default_factory=lambda: _float("STORE_PURGE_INTERVAL", 3600.0))
 
 
 def get_settings() -> Settings:

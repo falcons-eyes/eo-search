@@ -1,11 +1,18 @@
-// Mock backend for demo / local development (apiBase empty, ?mock=1, or ?mock=v1).
+// Mock backend for demo / local development (apiBase empty, ?mock=1, ?mock=v2 or ?mock=v1).
 // EVERYTHING HERE IS INVENTED SAMPLE TEXT. None of it is taken from EO videos
 // or transcripts. Video ids are obvious placeholders ("SAMPLE…"), not real videos.
 // People and companies named here are fictional.
 //
-// ?mock=v1 imitates the current v1 server: /api/meta, /api/videos*, /api/answers,
-// /api/suggest return 404, search ignores the v2 parameters, and /api/ask sends
-// only `sources` / `token` / `done`.
+// ?mock=1 speaks v3: pagination fields (total / total_capped / next_offset),
+// `status` events and `: ping` comments on /api/ask, `busy` errors, and
+// /api/threads. ?mock=v2 drops all of that (no total, offset ≤ 50, threads 404)
+// so the client's fallbacks can be exercised. ?mock=v1 imitates the v1 server:
+// /api/meta, /api/videos*, /api/answers, /api/suggest return 404, search ignores
+// the v2 parameters, and /api/ask sends only `sources` / `token` / `done`.
+//
+// The corpus has the real index's shape (993 + 291 videos, 4 moments each), so
+// pagination has something to page through. Only the first 28 videos are
+// hand-written; the rest are generated placeholders.
 //
 // Handy test triggers (put the word anywhere in the query):
 //   "429"            → rate-limited response
@@ -15,12 +22,20 @@
 //   "nolink" / "공유불가" → answered, but done.answer_id is null (not saved, e.g. verbatim copy)
 //   "cut" / "끊김"    → the stream stops mid-answer without a `done` event
 //   "slow" / "천천히" → tokens arrive slowly (for testing actions during streaming)
+//   "busy" / "혼잡"   → v3: the first attempt gets 503 busy (Retry-After 4), the retry works
+//   "busy2" / "혼잡2" → v3: the first attempt gets `event: error` code busy (retry_after 3)
+//   "unverified" / "확인필요" → v3: `event: quality` unverified (answer shown with a caution note)
+//   "partial" / "일부만"      → v3: `event: quality` partial
+//   "noevidence" / "근거없음"  → v3: no sources, quality no_evidence, answer_id null, no follow-ups
 //
 // v2 follow-ups send history as [{answer_id}]; the mock looks the ids up in its
 // answer store, like the server. Legacy {q, a} history is accepted too, and then
 // (as on the server) the answer is not saved: answer_id is null.
 
 import { ApiError, consumeAsk } from './api.js';
+
+const NO_EVIDENCE_KO = '샘플 모드: EO 영상에서 이 질문에 답할 근거 장면을 찾지 못했어요.';
+const NO_EVIDENCE_EN = "Sample mode: no moment in EO's videos backs an answer to this question.";
 
 const KO = 'EO Korea';
 const EN = 'EO';
@@ -55,10 +70,43 @@ const VIDEOS = [
   [KO, '2021-03-04', 2455, '[샘플] 가상의 프롭테크 — 첫 투자자를 만난 카페', ['투자', '첫', '엔젤', '유치', '미팅']],
   [KO, '2019-09-30', 1712, '[샘플] 가상의 여행 스타트업 — 위기 때 줄인 것과 지킨 것', ['위기', '비용', '구조조정', '결정', '팀']],
   [KO, '2017-09-14', 1402, '[샘플] 가상의 1세대 창업자 — 처음 회사를 세우던 해', ['창업', '첫', '시작', '초기', '공동창업자']],
-].map(([channel, upload_date, duration, title, tags], i) => {
-  const video_id = `SAMPLEvid${String(i + 1).padStart(2, '0')}`;
+];
+
+// Generated placeholders up to the real index's size (993 EO Korea + 291 EO).
+const TOPICS_KO = [
+  ['첫 고객을 찾던 시기', ['고객', '첫', '영업', '초기']], ['투자 유치의 기록', ['투자', '유치', '시드', 'vc']],
+  ['피벗을 고민한 날들', ['피벗', '전환', '시장', '결정']], ['첫 채용의 기준', ['채용', '팀', '문화', '첫']],
+  ['공동창업자와의 대화', ['공동창업자', '갈등', '역할', '지분']], ['성장 지표를 읽는 법', ['지표', '성장', '리텐션', '마케팅']],
+  ['위기를 넘긴 결정', ['위기', '결정', '비용', '런웨이']], ['가격을 정한 이유', ['가격', '매출', '고객', '결정']],
+  ['해외 시장에 나간 이야기', ['글로벌', '해외', '시장', '진출']], ['AI 제품을 만든 과정', ['ai', '기술', '제품', '개발']],
+];
+const TOPICS_EN = [
+  ['finding first users', ['customer', 'first', 'users', 'growth']], ['raising a seed round', ['fundraising', 'investors', 'seed', 'raise']],
+  ['deciding to pivot', ['pivot', 'metrics', 'market', 'direction']], ['hiring early', ['hiring', 'team', 'engineers', 'culture']],
+  ['working with a co-founder', ['cofounder', 'conflict', 'roles', 'equity']], ['building with AI', ['ai', 'product', 'technology', 'engineers']],
+];
+const RAW = VIDEOS.slice();
+const day = (from, to, i, n) => {
+  const a = Date.UTC(...from); const b = Date.UTC(...to);
+  return new Date(b - Math.floor(((b - a) * i) / n)).toISOString().slice(0, 10);
+};
+for (const [ch, target, topics, from, to, label] of [
+  [KO, 993, TOPICS_KO, [2017, 8, 14], [2026, 11, 14], (n, tp) => `[샘플] 가상의 인터뷰 ${n} — ${tp}`],
+  [EN, 291, TOPICS_EN, [2022, 8, 1], [2026, 11, 11], (n, tp) => `[Sample] Fictional interview ${n}: ${tp}`],
+]) {
+  const have = RAW.filter((x) => x[0] === ch).length;
+  const need = target - have;
+  for (let i = 0; i < need; i += 1) {
+    const [tp, tags] = topics[i % topics.length];
+    RAW.push([ch, day(from, to, i, need), 900 + ((i * 397) % 2700), label(i + 1, tp), tags]);
+  }
+}
+const ALL = RAW.map(([channel, upload_date, duration, title, tags], i) => {
+  const video_id = i < 99 ? `SAMPLEvid${String(i + 1).padStart(2, '0')}` : `SAMPLEv${String(i + 1).padStart(4, '0')}`;
   return { video_id, channel, upload_date, duration, title, tags, url: `https://www.youtube.com/watch?v=${video_id}` };
 });
+VIDEOS.length = 0;
+VIDEOS.push(...ALL);
 
 const PHRASES_KO = [
   '데모용으로 지어낸 발췌문입니다. 실제 인터뷰 내용이 아닙니다.',
@@ -199,6 +247,26 @@ function rank(q, filters) {
     .map((x) => x.m);
 }
 
+/** Search candidates: the matching moments (or, like a vector index, the nearest 40). */
+function candidates(q, filters, cap) {
+  const scored = MOMENTS.filter((m) => inRange(m.v, filters))
+    .map((m, i) => ({ m, s: score(q, m), i }))
+    .sort((a, b) => b.s - a.s || a.i - b.i);
+  const hits = scored.filter((x) => x.s >= 1);
+  const list = (hits.length ? hits : scored.slice(0, 40)).map((x) => x.m);
+  return { list: list.slice(0, cap), capped: list.length > cap };
+}
+
+/** A mock link opened in another browser: rebuild a canned answer. */
+function canned(id) {
+  if (!/^mock[A-Za-z0-9]{6,12}$/.test(id)) return null;
+  const sources = ANSWER_ORDER.map((m, i) => toSource(m, i + 1, false));
+  return {
+    answer_id: id, q: '첫 고객 100명은 어떻게 모았나요?', channel: 'all', from: null, to: null,
+    created_at: '2026-12-17T03:00:00Z', answer: ANSWER_KO, sources, followups: FOLLOWUPS_KO,
+  };
+}
+
 function notFound() {
   return new ApiError('not_found', 'not_found', { status: 404 });
 }
@@ -208,17 +276,18 @@ function notFound() {
 // ---------------------------------------------------------------------------
 const STORE_KEY = 'eo-search.mock-answers';
 function loadStore() {
-  try { return JSON.parse(sessionStorage.getItem(STORE_KEY) || '{}') || {}; } catch { return {}; }
+  try { return JSON.parse(localStorage.getItem(STORE_KEY) || '{}') || {}; } catch { return {}; }
 }
 function saveAnswer(rec) {
   try {
     const all = loadStore();
     all[rec.answer_id] = rec;
     const keys = Object.keys(all);
-    while (keys.length > 20) delete all[keys.shift()];
-    sessionStorage.setItem(STORE_KEY, JSON.stringify(all));
+    while (keys.length > 60) delete all[keys.shift()];
+    localStorage.setItem(STORE_KEY, JSON.stringify(all));
   } catch { /* storage may be blocked */ }
 }
+const busySeen = new Map(); // question -> attempts (the busy triggers fail only once)
 function newId() {
   const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
   let s = 'mock';
@@ -247,7 +316,9 @@ function sseStream(script, signal) {
   });
 }
 
-export function createMock({ v1 = false } = {}) {
+export function createMock({ version = 3 } = {}) {
+  const v1 = version === 1;
+  const v3 = version >= 3;
   return {
     async health() {
       await sleep(120);
@@ -271,19 +342,27 @@ export function createMock({ v1 = false } = {}) {
     },
 
     async search({ q, k = 10, offset = 0, channel = 'all', from = '', to = '', sort = 'relevance', group = 'none' }, signal) {
-      await sleep(420, signal);
-      if (!v1 && (offset < 0 || offset > 50 || k < 1 || k > 30)) throw new ApiError('bad_request', 'offset 0-50, k 1-30', { status: 422 });
-      if (triggers(q)) return v1 ? { results: [] } : { q, took_ms: 12, has_more: false, results: [] };
+      await sleep(320, signal);
+      const grouped = group === 'video';
+      const maxOffset = v3 ? (grouped ? 90 : 190) : 50;
+      if (!v1 && (offset < 0 || offset > maxOffset || k < 1 || k > 30)) throw new ApiError('bad_request', `offset 0-${maxOffset}, k 1-30`, { status: 422, code: 'bad_request' });
+      if (triggers(q)) return v1 ? { results: [] } : { q, took_ms: 12, has_more: false, results: [], ...(v3 ? { total: 0, total_capped: false, offset, next_offset: null } : {}) };
       if (v1) {
         return { results: rank(q, { channel }).slice(0, k).map((m, i) => toSource(m, i + 1, true)) };
       }
-      let ranked = rank(q, { channel, from, to });
+      // Like the server: a candidate pool (200 in v3, 60 in v2), dates sorted inside it.
+      const cap = v3 ? 200 : 60;
+      const pool = candidates(q, { channel, from, to }, cap);
+      let ranked = pool.list;
       const dated = sort === 'newest' || sort === 'oldest';
-      if (dated) {
-        // Like the server: date order only within the top 60 by relevance.
-        ranked = ranked.slice(0, 60).sort((a, b) => (sort === 'newest' ? -1 : 1) * a.v.upload_date.localeCompare(b.v.upload_date));
-      }
-      if (group === 'video') {
+      if (dated) ranked = ranked.slice().sort((a, b) => (sort === 'newest' ? -1 : 1) * a.v.upload_date.localeCompare(b.v.upload_date));
+      const pageInfo = (total, capped) => {
+        const next = offset + k < total && offset + k <= maxOffset ? offset + k : null;
+        return v3
+          ? { has_more: next !== null, total, total_capped: capped, offset, next_offset: next }
+          : { has_more: next !== null };
+      };
+      if (grouped) {
         const groups = [];
         const byId = new Map();
         for (const m of ranked) {
@@ -298,19 +377,26 @@ export function createMock({ v1 = false } = {}) {
         const page = groups.slice(offset, offset + k);
         let n = 0;
         return {
-          q, took_ms: 31, has_more: offset + k < groups.length && offset + k <= 50,
+          q, took_ms: 31, ...pageInfo(groups.length, pool.capped),
           groups: page.map((g) => ({ video: g.video, moments: g.moments.map((m) => toSource(m, (n += 1), false)) })),
         };
       }
       const page = ranked.slice(offset, offset + k);
-      const more = offset + k < ranked.length && offset + k <= 50 && !(dated && offset + k > 60);
-      return { q, took_ms: 24, has_more: more, results: page.map((m, i) => toSource(m, offset + i + 1, false)) };
+      return { q, took_ms: 24, ...pageInfo(ranked.length, pool.capped), results: page.map((m, i) => toSource(m, offset + i + 1, false)) };
     },
 
     async ask({ q, k = 8, channel = 'all', from = '', to = '', history = null }, handlers, signal) {
-      await sleep(380, signal);
+      await sleep(260, signal);
       const empty = triggers(q);
       const low = q.toLowerCase();
+      const busyStream = v3 && (low.includes('busy2') || q.includes('혼잡2'));
+      const busyHttp = v3 && !busyStream && (low.includes('busy') || q.includes('혼잡'));
+      if (busyHttp || busyStream) {
+        const n = (busySeen.get(q) || 0) + 1;
+        busySeen.set(q, n);
+        if (n === 1 && busyHttp) throw new ApiError('busy', 'busy', { status: 503, code: 'busy', retryAfter: 4, requestId: 'mock-req-busy' });
+      }
+      const busyNow = busyStream && busySeen.get(q) === 1;
       const korean = /[가-힣]/.test(q);
       // History: v2 sends [{answer_id}] (looked up in the store); {q, a} is the legacy form.
       const hist = !v1 && Array.isArray(history) ? history.slice(-2) : [];
@@ -326,10 +412,17 @@ export function createMock({ v1 = false } = {}) {
       } else {
         pool = ANSWER_ORDER.filter((m) => inRange(m.v, v1 ? { channel } : { channel, from, to })).slice(0, Math.min(k, 9));
       }
-      const sources = empty ? [] : pool.map((m, i) => toSource(m, i + 1, v1));
+      const quality = !v3 ? ''
+        : (low.includes('noevidence') || q.includes('근거없음')) ? 'no_evidence'
+          : (low.includes('unverified') || q.includes('확인필요')) ? 'unverified'
+            : (low.includes('partial') || q.includes('일부만')) ? 'partial' : 'ok';
+      const noEvidence = quality === 'no_evidence';
+      const sources = empty || noEvidence ? [] : pool.map((m, i) => toSource(m, i + 1, v1));
 
       let answer = '';
-      if (!empty) {
+      if (noEvidence) {
+        answer = korean ? NO_EVIDENCE_KO : NO_EVIDENCE_EN;
+      } else if (!empty) {
         answer = follow ? (korean ? FOLLOW_KO : FOLLOW_EN) : (korean ? ANSWER_KO : ANSWER_EN);
         // Drop citations that point past the returned sources (e.g. filters).
         answer = answer.replace(/\s*\[(\d+)(?:,\s*(\d+))?\]/g, (m, x, y) => {
@@ -339,35 +432,55 @@ export function createMock({ v1 = false } = {}) {
       }
       const followups = korean ? FOLLOWUPS_KO : FOLLOWUPS_EN;
       // Saved (and shareable) only with sources, without a verbatim copy, and without legacy history.
-      const unsaved = empty || !sources.length || legacy || low.includes('nolink') || q.includes('공유불가');
+      const unsaved = empty || noEvidence || !sources.length || legacy || low.includes('nolink') || q.includes('공유불가');
       const provisional = newId();
       const answer_id = unsaved ? null : provisional;
       const cut = low.includes('cut') || q.includes('끊김');
       const slow = low.includes('slow') || q.includes('천천히');
 
+      const parent = follow && !legacy ? hist.map((h) => h && h.answer_id).filter((id) => id && store[id]).pop() || null : null;
+      const parentRec = parent ? store[parent] : null;
+
       const script = [];
+      if (v3 && follow) script.push({ wait: 120, event: 'status', data: { stage: 'rewriting' } });
       if (!v1) script.push({ event: 'meta', data: { answer_id: legacy ? null : provisional, search_q: searchQ } });
-      script.push({ event: 'sources', data: { sources } });
-      script.push({ raw: ': keep-alive comment\n\n' });
+      if (v3) script.push({ wait: follow ? 420 : 160, event: 'status', data: { stage: 'searching' } });
+      if (busyNow) {
+        script.push({ wait: 300, event: 'error', data: { code: 'busy', message: 'LLM queue is full (sample)', retry_after: 3, request_id: 'mock-req-busy2' } });
+        await consumeAsk(sseStream(script, signal), handlers);
+        return;
+      }
+      script.push({ wait: v3 ? 380 : 0, event: 'sources', data: { sources } });
+      script.push({ raw: ': ping\n\n' });
       script.push({ event: 'x-debug', data: { note: 'unknown events must be ignored' } });
+      if (v3 && sources.length) script.push({ event: 'status', data: { stage: 'generating' } });
       if (low.includes('llm')) {
         script.push({ wait: 500, event: 'error', data: { code: 'llm_unavailable', message: 'LLM unavailable (sample)' } });
       } else {
         await sleep(0);
         let chunks = answer.match(/[\s\S]{1,3}/g) || [];
         if (cut) chunks = chunks.slice(0, Math.ceil(chunks.length / 3));
-        chunks.forEach((c, i) => script.push({ wait: i === 0 ? 320 : slow ? 70 : 16, event: 'token', data: { t: c } }));
+        chunks.forEach((c, i) => {
+          if (v3 && i && i % 40 === 0) script.push({ raw: ': ping\n\n' });
+          script.push({ wait: i === 0 ? 320 : slow ? 70 : 16, event: 'token', data: { t: c } });
+        });
         if (cut) {
           // A final frame with no blank line after it: the reader must drop it.
           script.push({ wait: 60, raw: 'event: done\ndata: {"answer_id": null}' });
         } else {
-          if (!v1 && !empty && sources.length) script.push({ wait: 240, event: 'followups', data: { questions: followups } });
-          script.push({ event: 'done', data: v1 ? {} : { answer_id, cached: false, took_ms: 2310 } });
+          if (v3) script.push({ wait: 80, event: 'quality', data: { quality, flags: quality === 'unverified' ? ['uncited_claims', 'x-unknown-flag'] : quality === 'partial' ? ['partial_coverage'] : [] } });
+          if (!v1 && !empty && !noEvidence && sources.length) script.push({ wait: 240, event: 'followups', data: { questions: followups } });
+          const done = v1 ? {} : { answer_id, cached: false, took_ms: 2310 };
+          if (v3) done.parent_id = answer_id ? parent : null;
+          script.push({ event: 'done', data: done });
           if (answer_id) {
-            saveAnswer({
+            const rec = {
               answer_id, q, channel, from: from || null, to: to || null,
               created_at: new Date().toISOString(), answer, sources, followups,
-            });
+            };
+            if (v3 && quality !== 'ok') rec.quality = quality;
+            if (v3) Object.assign(rec, { parent_id: parent, turn: parentRec ? (parentRec.turn || 1) + 1 : 1 });
+            saveAnswer(rec);
           }
         }
       }
@@ -377,17 +490,32 @@ export function createMock({ v1 = false } = {}) {
     async answer(id, signal) {
       await sleep(260, signal);
       if (v1) throw notFound();
-      const rec = loadStore()[id];
-      if (rec) return rec;
-      if (/^mock[A-Za-z0-9]{6,12}$/.test(id)) {
-        // A mock link opened in another browser: rebuild a canned answer.
-        const sources = ANSWER_ORDER.map((m, i) => toSource(m, i + 1, false));
-        return {
-          answer_id: id, q: '첫 고객 100명은 어떻게 모았나요?', channel: 'all', from: null, to: null,
-          created_at: '2026-12-17T03:00:00Z', answer: ANSWER_KO, sources, followups: FOLLOWUPS_KO,
-        };
+      const rec = loadStore()[id] || canned(id);
+      if (!rec) throw notFound();
+      // Like the server: a single answer never says which answer it continues
+      // (no parent_id); `turn` stays. v2 has neither.
+      const { parent_id, turn, ...base } = rec; // eslint-disable-line no-unused-vars
+      return v3 ? { turn: turn || 1, ...base, quality: base.quality || null } : base;
+    },
+
+    async thread(id, signal) {
+      await sleep(300, signal);
+      if (!v3) throw notFound(); // v1/v2 servers have no /api/threads
+      const store = loadStore();
+      let rec = store[id] || canned(id);
+      if (!rec) throw notFound();
+      const turns = [];
+      let truncated = false;
+      while (rec && turns.length < 10) {
+        // Like the server: turns carry `turn` and `quality` (null for older rows), never parent_id.
+        const { parent_id, ...pub } = rec; // eslint-disable-line no-unused-vars
+        turns.unshift({ turn: 1, ...pub, quality: rec.quality || null });
+        if (!rec.parent_id) break;
+        const up = store[rec.parent_id];
+        if (!up) { truncated = true; break; }
+        rec = up;
       }
-      throw notFound();
+      return { thread_id: turns[0].answer_id, truncated, turns };
     },
 
     async videos({ channel = 'all', from = '', to = '', q = '', sort = 'newest', limit = 24, offset = 0 }, signal) {
@@ -396,7 +524,14 @@ export function createMock({ v1 = false } = {}) {
       const needle = String(q || '').toLowerCase();
       const list = VIDEOS.filter((v) => inRange(v, { channel, from, to }) && (!needle || v.title.toLowerCase().includes(needle)))
         .sort((a, b) => (sort === 'oldest' ? 1 : -1) * a.upload_date.localeCompare(b.upload_date));
-      return { total: list.length, items: list.slice(offset, offset + limit).map(videoOf) };
+      const max = v3 ? 60 : 50;
+      if (limit < 1 || limit > max || offset < 0) throw new ApiError('bad_request', 'bad_request', { status: 422, code: 'bad_request' });
+      const body = { total: list.length, items: list.slice(offset, offset + limit).map(videoOf) };
+      if (v3) {
+        const next = offset + limit < list.length ? offset + limit : null;
+        Object.assign(body, { offset, next_offset: next, has_more: next !== null });
+      }
+      return body;
     },
 
     async video(id, signal) {

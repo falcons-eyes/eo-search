@@ -1,18 +1,19 @@
-// Client for the eo-search API (see docs/API.md, v1 + v2).
+// Client for the eo-search API (see docs/API.md, v1 + v2 + v3).
 // /api/ask is POST + text/event-stream, so it is read with fetch + ReadableStream
 // (EventSource cannot POST). Unknown fields and unknown SSE events are ignored.
 
 export class ApiError extends Error {
   /**
-   * @param {'rate_limited'|'bad_request'|'not_found'|'http'|'network'|'stream'} kind
+   * @param {'rate_limited'|'busy'|'unavailable'|'bad_request'|'not_found'|'http'|'network'|'stream'} kind
    */
-  constructor(kind, message = kind, { status = 0, retryAfter = null, code = '' } = {}) {
+  constructor(kind, message = kind, { status = 0, retryAfter = null, code = '', requestId = '' } = {}) {
     super(message);
     this.name = 'ApiError';
     this.kind = kind;
     this.status = status;
     this.retryAfter = retryAfter;
     this.code = code;
+    this.requestId = requestId;
   }
 }
 
@@ -20,24 +21,36 @@ function joinUrl(base, path) {
   return base.replace(/\/+$/, '') + path;
 }
 
-function parseRetryAfter(res) {
-  const raw = res.headers.get('Retry-After');
-  if (!raw) return null;
+/** Seconds to wait, from a header or a JSON number. Anything odd → null. */
+export function seconds(raw) {
   const s = Number.parseInt(raw, 10);
   return Number.isFinite(s) && s > 0 && s < 3600 ? s : null;
 }
 
+/** v3: X-Request-Id (exposed via CORS). Only a short, safe token is kept. */
+function requestIdOf(res, body) {
+  const raw = (res && res.headers && res.headers.get('X-Request-Id')) || (body && body.request_id) || '';
+  return /^[A-Za-z0-9._:-]{1,64}$/.test(String(raw)) ? String(raw) : '';
+}
+
 async function errorFromResponse(res) {
+  let body = null;
+  try { body = await res.json(); } catch { /* not JSON */ }
+  const code = body && typeof body.error === 'string' ? body.error : '';
+  const opt = { status: res.status, code, requestId: requestIdOf(res, body) };
   if (res.status === 429) {
-    return new ApiError('rate_limited', 'rate_limited', { status: 429, retryAfter: parseRetryAfter(res) });
+    return new ApiError('rate_limited', 'rate_limited', { ...opt, retryAfter: seconds(res.headers.get('Retry-After')) });
+  }
+  if (res.status === 503 && (code === 'busy' || code === 'unavailable')) {
+    return new ApiError(code, code, { ...opt, retryAfter: seconds(res.headers.get('Retry-After')) });
   }
   if (res.status === 400 || res.status === 422) {
-    return new ApiError('bad_request', 'bad_request', { status: res.status });
+    return new ApiError('bad_request', 'bad_request', opt);
   }
   if (res.status === 404 || res.status === 405) {
-    return new ApiError('not_found', 'not_found', { status: res.status });
+    return new ApiError('not_found', 'not_found', opt);
   }
-  return new ApiError('http', `HTTP ${res.status}`, { status: res.status });
+  return new ApiError('http', `HTTP ${res.status}`, opt);
 }
 
 async function doFetch(url, init) {
@@ -75,7 +88,10 @@ export function create(base) {
     health: (signal) => getJSON(base, '/api/health', null, signal),
     meta: (signal) => getJSON(base, '/api/meta', null, signal),
 
-    /** @returns {Promise<{results?:object[], groups?:object[], has_more?:boolean, took_ms?:number}>} */
+    /**
+     * v3 adds total / total_capped / offset / next_offset; v2 only has_more.
+     * @returns {Promise<{results?:object[], groups?:object[], has_more?:boolean, total?:number, next_offset?:number|null}>}
+     */
     async search({ q, k = 10, offset = 0, channel = 'all', from = '', to = '', sort = '', group = '' }, signal) {
       const body = await getJSON(base, '/api/search', {
         q, k, channel,
@@ -88,6 +104,8 @@ export function create(base) {
     },
 
     answer: (id, signal) => getJSON(base, `/api/answers/${encodeURIComponent(id)}`, null, signal),
+    /** v3: the whole conversation ending at this answer. v2 servers answer 404. */
+    thread: (id, signal) => getJSON(base, `/api/threads/${encodeURIComponent(id)}`, null, signal),
     videos: ({ channel = 'all', from = '', to = '', q = '', sort = '', limit = 24, offset = 0 }, signal) =>
       getJSON(base, '/api/videos', { channel, from, to, q, sort, limit, offset: offset || '' }, signal),
     video: (id, signal) => getJSON(base, `/api/videos/${encodeURIComponent(id)}`, null, signal),
@@ -95,8 +113,9 @@ export function create(base) {
     suggest: (q, signal) => getJSON(base, '/api/suggest', { q }, signal),
 
     /**
-     * Streams an answer. Handlers: onMeta({answer_id, search_q}), onSources(sources[]),
-     * onToken(text), onFollowups(questions[]), onDone({answer_id, cached, took_ms}).
+     * Streams an answer. Handlers: onMeta({answer_id, search_q}), onStatus(stage) (v3),
+     * onSources(sources[]), onToken(text), onQuality({quality, flags}) (v3), onFollowups(questions[]),
+     * onDone({answer_id, cached, took_ms, parent_id}).
      * Resolves when the stream ends; rejects with ApiError on HTTP or `event: error`.
      */
     async ask({ q, k = 8, channel = 'all', from = '', to = '', history = null }, handlers, signal) {
@@ -129,6 +148,9 @@ export async function consumeAsk(stream, handlers) {
     }
     if (!payload || typeof payload !== 'object') return;
     switch (event) {
+      case 'status':
+        if (handlers.onStatus && typeof payload.stage === 'string') handlers.onStatus(payload.stage);
+        break;
       case 'meta':
         if (handlers.onMeta) handlers.onMeta(payload);
         break;
@@ -138,6 +160,11 @@ export async function consumeAsk(stream, handlers) {
       case 'token':
         if (typeof payload.t === 'string') handlers.onToken(payload.t);
         break;
+      case 'quality':
+        if (handlers.onQuality && typeof payload.quality === 'string') {
+          handlers.onQuality({ quality: payload.quality, flags: Array.isArray(payload.flags) ? payload.flags.filter((f) => typeof f === 'string') : [] });
+        }
+        break;
       case 'followups':
         if (handlers.onFollowups && Array.isArray(payload.questions)) handlers.onFollowups(payload.questions);
         break;
@@ -145,10 +172,14 @@ export async function consumeAsk(stream, handlers) {
         finished = true;
         handlers.onDone(payload);
         break;
-      case 'error':
-        throw new ApiError('stream', typeof payload.message === 'string' ? payload.message : 'stream error', {
-          code: typeof payload.code === 'string' ? payload.code : '',
-        });
+      case 'error': {
+        const code = typeof payload.code === 'string' ? payload.code : '';
+        const message = typeof payload.message === 'string' ? payload.message : 'stream error';
+        const requestId = typeof payload.request_id === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.test(payload.request_id) ? payload.request_id : '';
+        // v3: the LLM queue is full. Same handling as an HTTP 503 busy.
+        if (code === 'busy') throw new ApiError('busy', message, { code, retryAfter: seconds(payload.retry_after), requestId });
+        throw new ApiError('stream', message, { code, requestId, retryAfter: seconds(payload.retry_after) });
+      }
       default:
         break; // unknown events are ignored by contract
     }

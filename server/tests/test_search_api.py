@@ -10,12 +10,23 @@ SOURCE_KEYS = {"n", "chunk_id", "video_id", "channel", "title", "upload_date", "
 VIDEO_KEYS = {"video_id", "title", "channel", "upload_date", "duration", "url"}
 
 
-def _events(text):
+def _events(text, status=False):
+    """SSE events as (name, data). Comment lines (": ping") are skipped, and v3 `status`
+    events too unless status=True, so v2 ordering checks still apply."""
     out = []
     for block in text.strip().split("\n\n"):
-        lines = dict(line.split(": ", 1) for line in block.splitlines())
+        lines = dict(line.split(": ", 1) for line in block.splitlines() if not line.startswith(":"))
+        if not lines or (lines["event"] == "status" and not status):
+            continue
         out.append((lines["event"], json.loads(lines["data"])))
     return out
+
+
+def _err(r):
+    """Error body without the v3 request_id (which must match the X-Request-Id header)."""
+    body = r.json()
+    assert body.pop("request_id") == r.headers["x-request-id"]
+    return body
 
 
 # ---------------------------------------------------------------- health / meta
@@ -41,7 +52,7 @@ def test_meta(client):
 def test_no_docs_in_prod(client):
     for path in ("/docs", "/redoc", "/openapi.json"):
         r = client.get(path)
-        assert r.status_code == 404 and r.json() == {"error": "not_found"}
+        assert r.status_code == 404 and _err(r) == {"error": "not_found"}
 
 
 # ---------------------------------------------------------------- search
@@ -126,14 +137,14 @@ def test_search_group_by_video(client):
 def test_search_validation(client):
     bad = [
         {"q": ""}, {"q": "x" * 501}, {"q": "a", "k": 31}, {"q": "a", "k": 0}, {"q": "a", "channel": "jp"},
-        {"q": "a", "offset": 51}, {"q": "a", "sort": "random"}, {"q": "a", "group": "channel"},
+        {"q": "a", "offset": 191}, {"q": "a", "offset": 91, "group": "video"}, {"q": "a", "sort": "random"}, {"q": "a", "group": "channel"},
         {"q": "a", "from": "2020-13-01"}, {"q": "a", "from": "20"}, {"q": "a", "from": "2024", "to": "2020"},
         {"q": "a", "k": "many"},
     ]
     for params in bad:
         r = client.get("/api/search", params=params)
         assert r.status_code == 400, params
-        assert r.json() == {"error": "bad_request"}
+        assert _err(r) == {"error": "bad_request"}
 
 
 def test_search_rate_limit_uses_cf_header(index_dir, tmp_path):
@@ -142,7 +153,7 @@ def test_search_rate_limit_uses_cf_header(index_dir, tmp_path):
         codes = [c.get("/api/search", params={"q": "투자"}, headers=h).status_code for _ in range(6)]
         assert codes[:5] == [200] * 5 and codes[5] == 429
         r = c.get("/api/search", params={"q": "투자"}, headers=h)
-        assert r.json() == {"error": "rate_limited"}
+        assert _err(r) == {"error": "rate_limited"}
         assert 1 <= int(r.headers["retry-after"]) <= 60
         assert "retry-after" in r.headers.get("access-control-expose-headers", "").lower()
         # A different client IP is not affected.
@@ -205,7 +216,7 @@ def test_videos_list(client):
 
 
 def test_videos_validation(client):
-    for params in ({"limit": 0}, {"limit": 51}, {"offset": -1}, {"sort": "relevance"}, {"q": "x" * 101}, {"channel": "x"}):
+    for params in ({"limit": 0}, {"limit": 61}, {"offset": -1}, {"sort": "relevance"}, {"q": "x" * 101}, {"channel": "x"}):
         assert client.get("/api/videos", params=params).status_code == 400, params
 
 
@@ -213,7 +224,7 @@ def test_video_detail_and_not_found(client):
     body = client.get("/api/videos/AAAAAAAAAAA").json()
     assert set(body) == {"video", "chunks"} and body["chunks"] >= 2
     assert body["video"]["title"] == "구름빵 창업자의 실패담"
-    assert client.get("/api/videos/ZZZZZZZZZZZ").json() == {"error": "not_found"}
+    assert _err(client.get("/api/videos/ZZZZZZZZZZZ")) == {"error": "not_found"}
     assert client.get("/api/videos/short").status_code == 404
 
 
@@ -266,7 +277,8 @@ def test_ask_streams_meta_sources_tokens_followups_done(client):
     ev = _events(r.text)
     names = [e for e, _ in ev]
     assert names[0] == "meta" and names[1] == "sources" and names[-1] == "done"
-    assert names[-2] == "followups" and set(names[2:-2]) == {"token"}
+    assert names[-2] == "followups" and names[-3] == "quality" and set(names[2:-3]) == {"token"}
+    assert ev[-3][1] == {"quality": "ok", "flags": []}
     meta = ev[0][1]
     assert 10 <= len(meta["answer_id"]) <= 16 and meta["search_q"] == "구름빵 창업자는 어떻게 실패를 극복했나?"
     assert 1 <= len(ev[1][1]["sources"]) <= 4 and set(ev[1][1]["sources"][0]) == SOURCE_KEYS
@@ -294,10 +306,11 @@ def test_ask_cache_hit_and_share(client):
 
     aid = ev1[-1][1]["answer_id"]
     rec = client.get(f"/api/answers/{aid}").json()
-    assert set(rec) == {"answer_id", "q", "channel", "from", "to", "created_at", "answer", "sources", "followups"}
+    assert set(rec) == {"answer_id", "q", "channel", "from", "to", "created_at", "answer", "sources", "followups",
+                        "turn", "quality"}
     assert rec["answer"] == "가상의 답변입니다 [1]." and rec["q"] == body["q"] and rec["from"] is None
     assert rec["sources"] == ev1[1][1]["sources"] and len(rec["followups"]) == 3
-    assert client.get("/api/answers/doesNotExist1").json() == {"error": "not_found"}
+    assert _err(client.get("/api/answers/doesNotExist1")) == {"error": "not_found"}
     assert client.get("/api/answers/bad!id").status_code == 404
 
 
@@ -441,7 +454,7 @@ def test_llm_calls_respect_concurrency(index_dir, tmp_path):
     texts = asyncio.run(run())
     assert SlowLLM.peak == 1
     # Requests that could not get a slot either answered with the raw query or reported busy.
-    assert all("event: done" in t or "llm_unavailable" in t for t in texts)
+    assert all("event: done" in t or '"code": "busy"' in t or '"error":"busy"' in t for t in texts)
 
 
 def test_ask_error_event_hides_internals(index_dir, tmp_path):
@@ -465,7 +478,7 @@ def test_ask_guard_repairs_kana_in_stream(index_dir, tmp_path):
 def test_ask_validation_and_cors(client):
     assert client.post("/api/ask", json={"q": ""}).status_code == 400
     assert client.post("/api/ask", json={"q": "a", "k": 99}).status_code == 400
-    assert client.post("/api/ask", json={"q": "a", "channel": "jp"}).json() == {"error": "bad_request"}
+    assert _err(client.post("/api/ask", json={"q": "a", "channel": "jp"})) == {"error": "bad_request"}
     assert client.post("/api/ask", content=b"not json", headers={"Content-Type": "application/json"}).status_code == 400
     r = client.options(
         "/api/ask",
@@ -480,13 +493,13 @@ def test_ask_validation_and_cors(client):
 def test_ask_body_limits(client):
     big = {"q": "a", "history": [{"q": "x", "a": "가" * 9000}]}
     r = client.post("/api/ask", content=json.dumps(big, ensure_ascii=False).encode(), headers={"Content-Type": "application/json"})
-    assert r.status_code == 413 and r.json() == {"error": "payload_too_large"}
+    assert r.status_code == 413 and _err(r) == {"error": "payload_too_large"}
 
     def chunked():
         yield b'{"q": "a"}'
 
     r = client.post("/api/ask", content=chunked(), headers={"Content-Type": "application/json"})
-    assert r.status_code == 411 and r.json() == {"error": "length_required"}
+    assert r.status_code == 411 and _err(r) == {"error": "length_required"}
     # Two full-length history turns in Korean fit in the body cap.
     ok = {"q": "가" * 500, "history": [{"q": "나" * 500, "a": "다" * 1500}] * 2}
     payload = json.dumps(ok, ensure_ascii=False).encode()

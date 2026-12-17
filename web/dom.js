@@ -30,11 +30,19 @@ const ICONS = {
   prev: ['M15 6l-6 6 6 6'],
   next: ['M9 6l6 6-6 6'],
   arrow: ['M5 12h14', 'M13 6l6 6-6 6'],
+  info: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M12 11v5', 'M12 8h.01'],
   back: ['M19 12H5', 'M11 6l-6 6 6 6'],
   search: ['M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13z', 'M20 20l-4.8-4.8'],
   plus: ['M12 5v14', 'M5 12h14'],
   keyboard: ['M3 7h18v10H3z', 'M7 10h.01', 'M11 10h.01', 'M15 10h.01', 'M8 14h8'],
   follow: ['M5 5v6a4 4 0 0 0 4 4h10', 'M15 11l4 4-4 4'],
+  send: ['M12 19V5', 'M6 11l6-6 6 6'],
+  stop: ['M7 7h10v10H7z'],
+  edit: ['M4 20h4L19 9l-4-4L4 16z', 'M13 7l4 4'],
+  down: ['M12 5v14', 'M6 13l6 6 6-6'],
+  chev: ['M9 6l6 6-6 6'],
+  clock: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M12 7v5l3 2'],
+  grid: ['M4 4h7v7H4z', 'M13 4h7v7h-7z', 'M4 13h7v7H4z', 'M13 13h7v7h-7z'],
 };
 export function icon(name, cls = '') {
   const svg = document.createElementNS(SVG_NS, 'svg');
@@ -242,7 +250,11 @@ export function toast(msg) {
   clearTimeout(toastTimer);
   toastEl.textContent = msg;
   toastEl.classList.add('is-on');
-  toastTimer = setTimeout(() => { toastEl.classList.remove('is-on'); }, 2600);
+  toastTimer = setTimeout(() => {
+    toastEl.classList.remove('is-on');
+    // Gone from the screen, gone from the accessibility tree.
+    toastTimer = setTimeout(() => { toastEl.textContent = ''; }, 250);
+  }, 2600);
 }
 
 export async function copyText(text) {

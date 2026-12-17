@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import heapq
 import json
+import logging
 import math
 import os
 import re
@@ -10,12 +12,16 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Iterator
 
 import numpy as np
 
 from . import textproc
+from .resilience import LRU, RateLimitedLog
+
+log = logging.getLogger("eo_search.index")
 
 DB_NAME = "eo.sqlite"
 EMB_NAME = "emb.npy"
@@ -151,10 +157,27 @@ class EmbeddingCache:
 
 DATE_RE = re.compile(r"^(\d{4})(?:-(\d{2})-(\d{2}))?$")
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
-# Date-sorted results are ordered within this many top relevance results, so that
+# Candidate pool: every search ranks and de-duplicates this many top results once (cached),
+# then pages are slices of it. Date-sorted results are ordered within the same pool, so
 # pages stay consistent while paging with `offset`.
-SORT_POOL = 60
+POOL = 200
+SORT_POOL = POOL  # v2 name
+# Ranked depth per retrieval leg (lexical, dense) when building the pool.
+POOL_DEPTH = 400
 MAX_PER_GROUP = 3
+CONN_IDLE = 16  # idle read-only connections kept open (above the search concurrency)
+
+# FTS5 rejects some user queries; that is an empty result, not a database failure.
+_FTS_QUERY_ERRORS = ("fts5", "syntax error", "no such column", "unterminated", "unknown special query")
+
+
+def _fts_syntax_error(e: sqlite3.OperationalError) -> bool:
+    msg = str(e).lower()
+    return any(m in msg for m in _FTS_QUERY_ERRORS)
+
+
+def _short(e: BaseException) -> str:
+    return str(e).splitlines()[0][:120] if str(e) else ""
 
 
 def parse_date_bound(value: str | None, end: bool) -> int:
@@ -304,10 +327,77 @@ class SearchIndex:
         self._qlock = threading.Lock()
         self._rcache: OrderedDict[tuple, list[tuple[int, float]]] = OrderedDict()
         self._rcache_size = 256
-        self._masks: dict[Filters, np.ndarray] = {}
+        self._pcache: LRU[tuple, list[tuple[int, float]]] = LRU(256)
+        self._masks: LRU[Filters, np.ndarray] = LRU(64)
+        # Small pool of read-only connections. A connection is checked out for one query
+        # and returned, so worker threads that come and go (anyio retires idle threads)
+        # never strand one. At most CONN_IDLE stay open while idle.
+        self._idle: list[sqlite3.Connection] = []
+        self._pool_lock = threading.Lock()
+        self._open = 0
+        self._closed = False
+        # Dense search health for /api/ready only: False after the last dense query failed.
+        # Caching decisions use the per-call degraded flag, never this shared attribute.
+        self.dense_ok = True
+        self.dense_failures = 0
+        self._warn = RateLimitedLog(60.0)
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self._db_uri, uri=True, check_same_thread=False)
+
+    @property
+    def open_connections(self) -> int:
+        return self._open
+
+    @contextmanager
+    def _conn(self) -> Iterator[sqlite3.Connection]:
+        """Check out a connection for one query; it goes back to the pool afterwards."""
+        with self._pool_lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("index is closed")
+            con = self._idle.pop() if self._idle else None
+            if con is None:
+                self._open += 1
+        if con is None:
+            try:
+                con = self._connect()
+            except BaseException:
+                with self._pool_lock:
+                    self._open -= 1
+                raise
+        try:
+            yield con
+        finally:
+            with self._pool_lock:
+                keep = not self._closed and len(self._idle) < CONN_IDLE
+                if keep:
+                    self._idle.append(con)
+                else:
+                    self._open -= 1
+            if not keep:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+
+    def close(self) -> None:
+        with self._pool_lock:
+            self._closed = True
+            idle, self._idle = self._idle, []
+            self._open -= len(idle)
+        for con in idle:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+    def ping(self) -> bool:
+        try:
+            with self._conn() as con:
+                con.execute("SELECT 1 FROM meta LIMIT 1").fetchall()
+            return True
+        except sqlite3.Error:
+            return False
 
     @property
     def n_videos(self) -> int:
@@ -325,6 +415,7 @@ class SearchIndex:
         with self._qlock:
             self._qcache.clear()
             self._rcache.clear()
+        self._pcache.clear()
 
     # -- metadata ------------------------------------------------------------------
 
@@ -366,17 +457,20 @@ class SearchIndex:
                 m &= self.chunk_date >= f.date_from
             if f.date_to:
                 m &= self.chunk_date <= f.date_to
-            if len(self._masks) > 64:
-                self._masks.clear()
-            self._masks[f] = m
+            self._masks.put(f, m)
         return m
 
     def lexical(self, q: str, channel_or_filters: "str | Filters" = "all", limit: int = 100,
                 rowid_range: tuple[int, int] | None = None) -> list[int]:
+        return self._lexical(q, channel_or_filters, limit, rowid_range)[0]
+
+    def _lexical(self, q: str, channel_or_filters: "str | Filters" = "all", limit: int = 100,
+                 rowid_range: tuple[int, int] | None = None) -> tuple[list[int], bool]:
+        """(ids, ok). ok is False when the database failed (not for a query FTS rejects)."""
         f = channel_or_filters if isinstance(channel_or_filters, Filters) else Filters(channel=channel_or_filters)
         match = textproc.fts_query(q)
         if not match:
-            return []
+            return [], True
         mask = self._mask(f)
         fetch = limit if mask is None else min(limit * 5, 3000)
         sql = "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?"
@@ -386,17 +480,23 @@ class SearchIndex:
             args += [int(rowid_range[0]), int(rowid_range[1])]
         sql += " ORDER BY bm25(chunks_fts, 2.0, 1.0) LIMIT ?"
         args.append(fetch)
-        con = self._connect()
         try:
-            rows = con.execute(sql, args).fetchall()
-        except sqlite3.OperationalError:
-            return []
-        finally:
-            con.close()
+            with self._conn() as con:
+                rows = con.execute(sql, args).fetchall()
+        except sqlite3.OperationalError as e:
+            if _fts_syntax_error(e):
+                return [], True
+            if self._warn.ok("lexical"):
+                log.warning("full-text search failed (%s: %s)", type(e).__name__, _short(e))
+            return [], False
+        except sqlite3.Error as e:  # e.g. ProgrammingError after close() at shutdown
+            if self._warn.ok("lexical"):
+                log.warning("full-text search failed (%s)", type(e).__name__)
+            return [], False
         ids = [r[0] for r in rows]
         if mask is not None:
             ids = [i for i in ids if mask[i]]
-        return ids[:limit]
+        return ids[:limit], True
 
     def query_vector(self, q: str) -> np.ndarray:
         key = q.strip()
@@ -404,12 +504,30 @@ class SearchIndex:
             if key in self._qcache:
                 self._qcache.move_to_end(key)
                 return self._qcache[key]
-        v = self.embedder.encode([key], batch_size=1)[0]
+        enc_one = getattr(self.embedder, "encode_query", None)
+        v = enc_one(key) if enc_one is not None else self.embedder.encode([key], batch_size=1)[0]
         with self._qlock:
             self._qcache[key] = v
             if len(self._qcache) > self._qcache_size:
                 self._qcache.popitem(last=False)
         return v
+
+    def _dense_safe(self, fn: Callable[[], list[int]]) -> tuple[list[int], bool]:
+        """Run a dense leg; on any failure fall back to lexical only (logged, not raised)."""
+        if self.embedder is None:
+            return [], False
+        try:
+            out = fn()
+        except Exception as e:  # noqa: BLE001 - search must keep working without the model
+            self.dense_ok = False
+            self.dense_failures += 1
+            if self._warn.ok("dense"):
+                log.warning("dense search failed (%s); using full-text search only", type(e).__name__)
+            return [], False
+        if not self.dense_ok:
+            log.info("dense search recovered")
+        self.dense_ok = True
+        return out, True
 
     def dense(self, q: str, channel_or_filters: "str | Filters" = "all", limit: int = 100) -> list[int]:
         if self.embedder is None:
@@ -439,49 +557,66 @@ class SearchIndex:
 
     def ranked(self, q: str, filters: Filters, depth: int = 100) -> list[tuple[int, float]]:
         """Fused (and optionally reranked) candidates, best first. Cached per query/filters."""
+        return self.ranked_info(q, filters, depth)[0]
+
+    def ranked_info(self, q: str, filters: Filters, depth: int = 100) -> tuple[list[tuple[int, float]], bool]:
+        """(candidates, degraded). degraded is per call: a leg (full-text, dense or rerank)
+        failed for this query, so the result is not cached."""
         key = (q.strip(), filters, depth, self.reranker is not None)
         with self._qlock:
             hit = self._rcache.get(key)
             if hit is not None:
                 self._rcache.move_to_end(key)
-                return hit
-        lex = self.lexical(q, filters, depth)
-        den = self.dense(q, filters, depth)
+                return hit, False
+        lex, lex_ok = self._lexical(q, filters, depth)
+        den, dense_ok = self._dense_safe(lambda: self.dense(q, filters, depth))
+        if self.embedder is None:
+            dense_ok = True  # FTS-only by configuration is not a degradation
         fused = _rrf([den, lex])
         order = sorted(fused, key=lambda i: -fused[i])
+        out = [(i, fused[i]) for i in order]
         if self.reranker is not None and order:
-            out = self._rerank(q, order, fused)
-        else:
-            out = [(i, fused[i]) for i in order]
+            try:
+                out = self._rerank(q, order, fused)
+            except Exception as e:  # noqa: BLE001 - keep the fused order
+                dense_ok = False
+                if self._warn.ok("rerank"):
+                    log.warning("rerank failed (%s); using fused order", type(e).__name__)
+        if not (dense_ok and lex_ok):
+            return out, True  # degraded: do not cache, so that recovery shows up at once
         with self._qlock:
             self._rcache[key] = out
             if len(self._rcache) > self._rcache_size:
                 self._rcache.popitem(last=False)
-        return out
+        return out, False
 
     def select(self, ranked: list[tuple[int, float]], n: int, max_per_video: int = 2,
                same_video_discount: float = 0.7) -> list[tuple[int, float]]:
         """Greedy diverse pick: further chunks of an already-chosen video are discounted,
-        neighbouring windows of a chosen chunk are dropped, at most max_per_video per video."""
+        neighbouring windows of a chosen chunk are dropped, at most max_per_video per video.
+
+        Lazy greedy with a heap: an entry's effective score only goes down as its video
+        gets picks, so a popped entry whose pick count is unchanged is the true maximum
+        (ties go to the earlier position, as in a linear scan).
+        """
         score = dict(ranked)
-        pool = [i for i, _ in ranked]
+        heap = [(-sc, pos, idx, 0) for pos, (idx, sc) in enumerate(ranked)]
+        heapq.heapify(heap)
         chosen: list[tuple[int, float]] = []
         per_video: dict[str, list[int]] = {}
-        while len(chosen) < n and pool:
-            best_pos, best_eff = -1, -1.0
-            for pos, idx in enumerate(pool):
-                taken = per_video.get(self.video_ids[idx])
+        while len(chosen) < n and heap:
+            neg, pos, idx, seen = heapq.heappop(heap)
+            taken = per_video.setdefault(self.video_ids[idx], [])
+            if len(taken) != seen:
                 eff = score[idx] * (same_video_discount ** len(taken)) if taken else score[idx]
-                if eff > best_eff:
-                    best_pos, best_eff = pos, eff
-            best = pool.pop(best_pos)
-            taken = per_video.setdefault(self.video_ids[best], [])
+                heapq.heappush(heap, (-eff, pos, idx, len(taken)))
+                continue
             if len(taken) >= max_per_video:
                 continue
-            if any(abs(int(self.seqs[best]) - int(self.seqs[j])) <= 1 for j in taken):
+            if any(abs(int(self.seqs[idx]) - int(self.seqs[j])) <= 1 for j in taken):
                 continue
-            taken.append(best)
-            chosen.append((best, score[best]))
+            taken.append(idx)
+            chosen.append((idx, score[idx]))
         return chosen
 
     def _hit(self, idx: int, score: float) -> Hit:
@@ -507,41 +642,86 @@ class SearchIndex:
 
     # -- public queries ------------------------------------------------------------
 
+    def pool(self, q: str, filters: Filters) -> list[tuple[int, float]]:
+        """Top POOL diverse candidates (relevance order), cached per query and filters."""
+        return self.pool_info(q, filters)[0]
+
+    def pool_info(self, q: str, filters: Filters) -> tuple[list[tuple[int, float]], bool]:
+        """(pool, degraded). Only a pool built with every leg healthy is cached."""
+        key = (q.strip(), filters, self.reranker is not None)
+        hit = self._pcache.get(key)
+        if hit is not None:
+            return hit, False
+        ranked, degraded = self.ranked_info(q, filters, POOL_DEPTH)
+        out = self.select(ranked, POOL)
+        if not degraded:
+            self._pcache.put(key, out)
+        return out, degraded
+
     def search(self, q: str, k: int = 10, channel: str = "all", filters: Filters | None = None,
                max_per_video: int = 2) -> list[Hit]:
+        return self.search_info(q, k, channel, filters, max_per_video)[0]
+
+    def search_info(self, q: str, k: int = 10, channel: str = "all", filters: Filters | None = None,
+                    max_per_video: int = 2) -> tuple[list[Hit], bool]:
+        """(hits, degraded)."""
         f = filters or Filters(channel=channel)
-        chosen = self.select(self.ranked(q, f, self._depth(k)), k, max_per_video=max_per_video)
-        return [self._hit(i, s) for i, s in chosen]
+        if max_per_video == 2 and k <= POOL:
+            chosen, degraded = self.pool_info(q, f)
+            chosen = chosen[:k]
+        else:
+            ranked, degraded = self.ranked_info(q, f, POOL_DEPTH)
+            chosen = self.select(ranked, k, max_per_video=max_per_video)
+        return [self._hit(i, s) for i, s in chosen], degraded
+
+    def page(self, q: str, filters: Filters, k: int = 10, offset: int = 0,
+             sort: str = "relevance") -> tuple[list[Hit], int, bool]:
+        """One page of the candidate pool: (hits, total, total_capped)."""
+        chosen = self._date_sorted(self.pool(q, filters), sort, lambda it: it[0])
+        page = chosen[offset:offset + k]
+        return [self._hit(i, s) for i, s in page], len(chosen), len(chosen) >= POOL
 
     def search_page(self, q: str, filters: Filters, k: int = 10, offset: int = 0,
                     sort: str = "relevance") -> tuple[list[Hit], bool]:
-        need = offset + k + 1 if sort == "relevance" else SORT_POOL
-        chosen = self.select(self.ranked(q, filters, self._depth(need)), need)
-        chosen = self._date_sorted(chosen, sort, lambda it: it[0])
-        page = chosen[offset:offset + k]
-        return [self._hit(i, s) for i, s in page], len(chosen) > offset + k
+        hits, total, _ = self.page(q, filters, k, offset, sort)
+        return hits, total > offset + k
 
-    def search_groups(self, q: str, filters: Filters, k: int = 10, offset: int = 0,
-                      sort: str = "relevance") -> tuple[list[tuple[str, list[Hit]]], bool]:
-        need = offset + k + 1 if sort == "relevance" else SORT_POOL
-        ranked = self.ranked(q, filters, min(400, max(100, need * 4)))
-        groups: dict[str, list[tuple[int, float]]] = {}
+    def group_page(self, q: str, filters: Filters, k: int = 10, offset: int = 0,
+                   sort: str = "relevance") -> tuple[list[tuple[str, list[Hit]]], int, bool]:
+        """Videos among the top POOL fused candidates, each with up to MAX_PER_GROUP
+        non-adjacent moments: (page, total distinct videos, total_capped)."""
+        ranked = self.ranked(q, filters, POOL_DEPTH)
+        order: list[str] = []
+        seen: set[str] = set()
+        for idx, _ in ranked[:POOL]:
+            vid = self.video_ids[idx]
+            if vid not in seen:
+                seen.add(vid)
+                order.append(vid)
+        if sort in ("newest", "oldest"):
+            sign = -1 if sort == "newest" else 1
+            vdate = {vid: int(self.chunk_date[self.video_chunks[vid][0]]) for vid in order}
+            order = sorted(order, key=lambda v: sign * vdate[v])
+        page_vids = order[offset:offset + k]
+        want = set(page_vids)
+        groups: dict[str, list[tuple[int, float]]] = {v: [] for v in page_vids}
         for idx, sc in ranked:
             vid = self.video_ids[idx]
-            g = groups.get(vid)
-            if g is None:
-                if len(groups) >= need:
-                    continue
-                g = groups[vid] = []
+            if vid not in want:
+                continue
+            g = groups[vid]
             if len(g) >= MAX_PER_GROUP:
                 continue
             if any(abs(int(self.seqs[idx]) - int(self.seqs[j])) <= 1 for j, _ in g):
                 continue
             g.append((idx, sc))
-        items = list(groups.items())
-        items = self._date_sorted(items, sort, lambda it: it[1][0][0])
-        page = items[offset:offset + k]
-        return [(vid, [self._hit(i, s) for i, s in g]) for vid, g in page], len(items) > offset + k
+        page = [(vid, [self._hit(i, s) for i, s in groups[vid]]) for vid in page_vids]
+        return page, len(order), len(ranked) > POOL
+
+    def search_groups(self, q: str, filters: Filters, k: int = 10, offset: int = 0,
+                      sort: str = "relevance") -> tuple[list[tuple[str, list[Hit]]], bool]:
+        page, total, _ = self.group_page(q, filters, k, offset, sort)
+        return page, total > offset + k
 
     def moments(self, video_id: str, q: str, k: int = 5) -> list[Hit]:
         ids = self.video_chunks.get(video_id)
@@ -550,11 +730,12 @@ class SearchIndex:
         lo, hi = int(ids.min()), int(ids.max())
         idset = {int(i) for i in ids}
         lex = [i for i in self.lexical(q, Filters(), 50, rowid_range=(lo, hi)) if i in idset]
-        den: list[int] = []
-        if self.embedder is not None:
+        def dense_leg() -> list[int]:
             qv = self.query_vector(q)
             sc = self.emb[ids] @ qv
-            den = [int(ids[j]) for j in np.argsort(-sc)[:50]]
+            return [int(ids[j]) for j in np.argsort(-sc)[:50]]
+
+        den, _ = self._dense_safe(dense_leg)
         fused = _rrf([den, lex])
         order = sorted(fused, key=lambda i: -fused[i])
         picked: list[int] = []

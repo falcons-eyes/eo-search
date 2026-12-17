@@ -33,9 +33,19 @@ services:
     tmpfs:
       - /tmp
     mem_limit: 4g
+    pids_limit: 512
+    ulimits:
+      nofile:
+        soft: 8192
+        hard: 8192
+    init: true
+    # Lets open answer streams finish (uvicorn waits up to 15 s) before SIGKILL.
+    stop_grace_period: 25s
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5).status == 200 else 1)"]
+      # /api/ready: 200 when the index and the answer store work (503 otherwise).
+      # An LLM outage does not make the container unhealthy: search still works.
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/ready', timeout=5).status == 200 else 1)"]
       interval: 30s
       timeout: 10s
       start_period: 120s

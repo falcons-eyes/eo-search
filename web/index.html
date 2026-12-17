@@ -2,13 +2,13 @@
 <html lang="ko">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <!-- connect-src is rewritten at deploy time by .github/workflows/pages.yml to 'self' + the API origin. -->
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: https://i.ytimg.com; font-src 'self'; connect-src 'self' http://localhost:*; frame-src https://www.youtube-nocookie.com; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; manifest-src 'self'">
   <meta name="referrer" content="strict-origin-when-cross-origin">
-  <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#1b1f23">
-  <title>eo-search · EO 창업가 인터뷰 검색</title>
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#111213">
+  <title>EO 영상 검색 · 창업가 인터뷰에서 답 찾기</title>
   <meta name="description" content="EO 창업가 인터뷰 영상을 자연어로 검색하고, 답의 근거가 된 장면을 바로 재생합니다.">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="preload" href="fonts/pretendard-bold-ksx1001.woff" as="font" type="font/woff" crossorigin>
@@ -27,14 +27,11 @@
   <header class="band">
     <div class="band-inner">
       <div class="band-bar">
+        <!-- Wordmark: one swappable component. To use an official logo, replace the
+             .brand-word span with an <img> (and update favicon.svg). -->
         <a class="brand" href="./">
-          <svg class="brand-mark" viewBox="0 0 40 24" aria-hidden="true" focusable="false">
-            <path class="bm-ko" d="M2 12h18"/>
-            <path class="bm-en" d="M20 12h18"/>
-            <circle cx="20" cy="12" r="7.5"/>
-          </svg>
-          <span class="brand-name">eo-search</span>
-          <span class="brand-sub" data-i18n="brandSub">EO 인터뷰 검색</span>
+          <span class="brand-word"><span class="brand-eo">EO</span> <span data-i18n="brandWord">영상 검색</span></span>
+          <span class="brand-sub" data-i18n="brandSub">비공식</span>
         </a>
         <div class="band-tools">
           <button type="button" class="tool-btn" id="keys-open" aria-keyshortcuts="Shift+/" data-i18n-label="shortcuts" aria-label="단축키">
@@ -105,9 +102,11 @@
 
   <footer class="colophon">
     <div class="colophon-inner">
+      <!-- Unofficial-service note: delete this one line to remove it. -->
+      <p class="unofficial" data-i18n="unofficial">EO의 공개 영상을 검색하는 비공식 서비스입니다.</p>
       <p data-i18n="asrNote">자막은 자동 음성 인식(ASR)으로 만들어 오류가 있을 수 있습니다.</p>
       <p>
-        <span data-i18n="rights">영상의 권리는 EO에 있으며, eo-search는 비공식 검색 도구입니다.</span>
+        <span data-i18n="rights">영상의 권리는 EO에 있습니다.</span>
         <a href="https://www.youtube.com/@eo_korea" rel="noopener noreferrer" target="_blank" data-i18n="linkKo">EO Korea 채널</a>
         <span aria-hidden="true">·</span>
         <a href="https://www.youtube.com/@eoglobal" rel="noopener noreferrer" target="_blank" data-i18n="linkEn">EO 채널</a>
@@ -130,10 +129,12 @@
     <dl class="keys-list">
       <div><dt><kbd>/</kbd></dt><dd data-i18n="keyFocus">검색창으로 이동</dd></div>
       <div><dt><kbd>Enter</kbd></dt><dd data-i18n="keyEnter">질문 보내기</dd></div>
+      <div><dt><kbd>Shift</kbd> <kbd>Enter</kbd></dt><dd data-i18n="keyNewline">입력창에서 줄바꿈</dd></div>
       <div><dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd data-i18n="keyArrows">자동완성 후보 이동</dd></div>
       <div><dt><kbd>J</kbd></dt><dd data-i18n="keyNext">다음 근거 장면 재생</dd></div>
       <div><dt><kbd>K</kbd></dt><dd data-i18n="keyPrev">이전 근거 장면 재생</dd></div>
       <div><dt><kbd>Esc</kbd></dt><dd data-i18n="keyEsc">자동완성·재생기·창 닫기</dd></div>
+      <div><dt><kbd>Esc</kbd></dt><dd data-i18n="keyStop">입력창에서 답변 중지</dd></div>
       <div><dt><kbd>?</kbd></dt><dd data-i18n="keyHelp">이 도움말 열기</dd></div>
     </dl>
     <p class="keys-toggle">

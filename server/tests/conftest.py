@@ -43,13 +43,14 @@ class FakeLLM:
     configured = True
 
     def __init__(self, fail=False, pieces=None, rewrite="구름빵 창업자 실패 극복", followups='["첫 질문은 무엇인가요?", "두 번째 후속 질문은?", "세 번째 질문입니다?"]',
-                 complete_fail=False, repair="투자자의 지원을"):
+                 complete_fail=False, repair="투자자의 지원을", expand="토스 규제"):
         self.fail = fail
         self.pieces = pieces or ["가상의 답변", "입니다 [1]."]
         self.rewrite = rewrite
         self.followups = followups
         self.complete_fail = complete_fail
         self.repair = repair
+        self.expand = expand
         self.last_messages = None
         self.stream_calls = 0
         self.complete_calls = []
@@ -68,11 +69,14 @@ class FakeLLM:
         from eo_search.llm import LLMError
 
         system = messages[0]["content"]
-        kind = "rewrite" if "standalone search query" in system else "repair" if "<word>" in messages[1]["content"] else "followups"
+        user = messages[1]["content"]
+        kind = ("rewrite" if "standalone search query" in system else "repair" if "<word>" in user
+                else "expand" if "Search terms:" in user else "followups")
         self.complete_calls.append((kind, messages))
         if self.complete_fail:
             raise LLMError("timeout")
-        return {"rewrite": self.rewrite, "followups": self.followups, "repair": self.repair}[kind]
+        return {"rewrite": self.rewrite, "followups": self.followups, "repair": self.repair,
+                "expand": self.expand}[kind]
 
     async def aclose(self):
         pass
