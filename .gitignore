@@ -1,0 +1,26 @@
+# 비밀값·환경 설정
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets/
+# 데이터·인덱스 (EO 저작물 원문은 레포에 올리지 않는다)
+data/
+index/
+*.db
+*.sqlite*
+*.npy
+*.parquet
+*.md.bak
+transcripts*/
+meta/
+# 빌드·캐시
+node_modules/
+dist/
+web/build/
+__pycache__/
+*.pyc
+.venv/
+.cache/
+.DS_Store

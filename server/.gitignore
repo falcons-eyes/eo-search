@@ -1,0 +1,5 @@
+models/
+data/
+index/
+.env
+tunnel.env

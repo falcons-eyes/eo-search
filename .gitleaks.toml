@@ -1,0 +1,23 @@
+title = "eo-search gitleaks config"
+[extend]
+useDefault = true
+
+[[rules]]
+id = "private-ipv4"
+description = "Private/CGNAT IPv4 address (LAN, Tailscale)"
+regex = '''\b(10\.\d{1,3}|192\.168|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}\b'''
+
+[[rules]]
+id = "tailnet-hostname"
+description = "Tailscale MagicDNS hostname"
+regex = '''[a-z0-9-]+\.[a-z0-9-]+\.ts\.net'''
+
+[[rules]]
+id = "nas-path"
+description = "NAS mount or share path"
+regex = '''(/mnt/nas/|/volume\d+/|\\\\[A-Za-z0-9-]+\\)'''
+
+[[rules]]
+id = "internal-hostname"
+description = "Internal host alias"
+regex = '''(?i)\b(pgx|spark|mbp2018|thinkstation)[a-z0-9-]*\b'''

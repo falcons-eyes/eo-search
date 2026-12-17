@@ -1,0 +1,65 @@
+name: eo-search
+
+x-common: &common
+  build: .
+  image: eo-search:latest
+  env_file: .env
+  user: "${EO_UID:-10001}:${EO_GID:-10001}"
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+services:
+  # Other services in this project (e.g. a tunnel connector) reach the API at
+  # http://eo-search-api:8000 on the compose network.
+  eo-search-api:
+    <<: *common
+    container_name: eo-search-api
+    environment:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      EMBED_THREADS: "4"
+    volumes:
+      - ${EO_INDEX_DIR:-./index}:/index:ro
+      - ${EO_MODELS_DIR:-./models}:/models:ro
+    ports:
+      # Loopback only. Public exposure is handled separately.
+      - "127.0.0.1:${EO_HOST_PORT:-8790}:8000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: 4g
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5).status == 200 else 1)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 120s
+      retries: 3
+
+  # One-off index build:  docker compose --profile ingest run --rm ingest
+  ingest:
+    <<: *common
+    profiles: ["ingest"]
+    command: ["python", "ingest.py"]
+    environment:
+      EMBED_THREADS: "8"
+    volumes:
+      - ${EO_DATA_DIR:-./data}:/data:ro
+      - ${EO_INDEX_DIR:-./index}:/index
+      - ${EO_MODELS_DIR:-./models}:/models
+    mem_limit: 6g
+    restart: "no"
+
+  # Cloudflare Tunnel connector. Its ingress (configured remotely) points at
+  # http://eo-search-api:8000. The token file stays on the server (mode 600).
+  cloudflared:
+    image: cloudflare/cloudflared:2026.11.2
+    command: tunnel --no-autoupdate run
+    env_file: ${TUNNEL_ENV_FILE:-./tunnel.env}
+    depends_on:
+      - eo-search-api
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
