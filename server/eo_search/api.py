@@ -139,6 +139,10 @@ def create_app(settings: Settings | None = None, index: SearchIndex | None = Non
     @app.middleware("http")
     async def guard(request: Request, call_next):
         cl = request.headers.get("content-length")
+        if cl is None and request.method in ("POST", "PUT", "PATCH"):
+            # Chunked bodies would bypass the size cap; browsers always send Content-Length,
+            # and the HTTP server rejects bodies longer than the declared length.
+            return JSONResponse({"error": "length_required"}, status_code=411)
         if cl is not None:
             try:
                 too_big = int(cl) > MAX_BODY
