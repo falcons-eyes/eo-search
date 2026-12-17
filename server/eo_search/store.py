@@ -7,6 +7,8 @@ other request data are stored. Rows expire after SHARE_DAYS days.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -46,8 +48,11 @@ V3_COLUMNS = (
     ("parent_id", "TEXT"),
     ("turn", "INTEGER NOT NULL DEFAULT 1"),
     ("quality", "TEXT"),
+    # v6: sha256 of the asking browser's owner key (never the key). Only the owner can
+    #     share a conversation, and a shared thread stops at the first turn of another owner.
+    ("owner_hash", "TEXT"),
 )
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 # v5: share ids for whole conversations. An answer id shows only that answer; the earlier
 #     turns are reachable only through a thread_id minted when the user shares the thread.
 THREAD_SHARES = """
@@ -62,11 +67,29 @@ CREATE INDEX IF NOT EXISTS thread_shares_created ON thread_shares(created_at);
 QUALITY_LABELS = frozenset({"ok", "partial", "unverified", "no_evidence"})
 MAX_THREAD_TURNS = 10
 
-_COLS = "id, created_at, q, channel, date_from, date_to, answer, sources, followups, parent_id, turn, quality"
+_COLS = ("id, created_at, q, channel, date_from, date_to, answer, sources, followups, parent_id, turn, quality, "
+         "owner_hash")
 
 
 def new_answer_id() -> str:
     return secrets.token_urlsafe(8)  # 11 chars of [A-Za-z0-9_-]
+
+
+OWNER_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{22,64}$")
+
+
+def owner_hash(owner_key: str | None, pepper: str = "") -> str | None:
+    """sha256 of a valid owner key (with an optional server-side pepper); None otherwise.
+    The raw key is never stored or logged."""
+    if not isinstance(owner_key, str) or not OWNER_KEY_RE.match(owner_key):
+        return None
+    data = (pepper + "\x00" + owner_key) if pepper else owner_key
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def same_owner(a: str | None, b: str | None) -> bool:
+    """NULL never matches anything, not even NULL."""
+    return bool(a) and bool(b) and hmac.compare_digest(a, b)
 
 
 def new_thread_id() -> str:
@@ -154,12 +177,13 @@ class AnswerStore:
     def put(self, rec: dict) -> None:
         with self._lock:
             self._con.execute(
-                f"INSERT OR REPLACE INTO answers ({_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                f"INSERT OR REPLACE INTO answers ({_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     rec["answer_id"], int(rec["created_ts"]), rec["q"], rec["channel"], rec["from"], rec["to"],
                     rec["answer"], json.dumps(rec["sources"], ensure_ascii=False),
                     json.dumps(rec["followups"], ensure_ascii=False),
                     rec.get("parent_id"), int(rec.get("turn") or 1), quality_label(rec.get("quality")),
+                    rec.get("owner_hash"),
                 ),
             )
             self._writes += 1
@@ -178,7 +202,7 @@ class AnswerStore:
             "answer_id": row[0], "q": row[2], "channel": row[3], "from": row[4], "to": row[5],
             "created_at": iso(row[1]), "answer": row[6], "sources": json.loads(row[7]),
             "followups": json.loads(row[8]), "parent_id": row[9], "turn": int(row[10] or 1),
-            "quality": row[11],
+            "quality": row[11], "owner_hash": row[12],
         }
 
     def get(self, answer_id: str) -> dict | None:
@@ -187,14 +211,16 @@ class AnswerStore:
         with self._lock:
             return self._get_locked(answer_id)
 
-    def share_thread(self, answer_id: str, max_turns: int = MAX_THREAD_TURNS) -> dict | None:
+    def share_thread(self, answer_id: str, owner: str | None,
+                     max_turns: int = MAX_THREAD_TURNS) -> dict | None:
         """Mint (or return the existing) share id for the conversation ending at answer_id:
-        {"thread_id", "turns"}. None if the answer is unknown or expired. Idempotent."""
+        {"thread_id", "turns"}. Only for the answer's owner (`owner` is the owner hash);
+        None if the answer is unknown, expired or not theirs. Idempotent."""
         if not ANSWER_ID_RE.match(answer_id or ""):
             return None
         with self._lock:
             chain = self._chain_locked(answer_id, max_turns)
-            if chain is None:
+            if chain is None or not same_owner(chain[0][-1].get("owner_hash"), owner):
                 return None
             cutoff = int(time.time() - self.ttl)
             row = self._con.execute(
@@ -228,6 +254,7 @@ class AnswerStore:
         cur = self._get_locked(answer_id)
         if cur is None:
             return None
+        owner = cur.get("owner_hash")
         chain, seen, truncated = [cur], {cur["answer_id"]}, False
         while cur["parent_id"]:
             if len(chain) >= max_turns:
@@ -235,7 +262,9 @@ class AnswerStore:
                 break
             pid = cur["parent_id"]
             parent = self._get_locked(pid) if pid not in seen and ANSWER_ID_RE.match(pid) else None
-            if parent is None:
+            # Only the leaf owner's own earlier turns: a follow-up on someone else's answer
+            # must not open that person's conversation.
+            if parent is None or not same_owner(parent.get("owner_hash"), owner):
                 truncated = True
                 break
             seen.add(pid)

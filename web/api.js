@@ -107,13 +107,17 @@ export function create(base) {
     /** v3: the whole conversation ending at this answer. v2 servers answer 404. */
     /** GET a shared conversation by its minted share id (never an answer id). */
     thread: (id, signal) => getJSON(base, `/api/threads/${encodeURIComponent(id)}`, null, signal),
-    /** Mint (idempotently) a share id for the conversation ending at answer_id: {thread_id, turns}. */
+    /**
+     * Mint (idempotently) a share id for the conversation ending at answer_id:
+     * {thread_id, turns}. 404 when the answer isn't stored or wasn't asked from
+     * this browser (owner_key).
+     */
     async createThread(answerId, signal) {
       const res = await doFetch(joinUrl(base, '/api/threads'), {
         method: 'POST',
         signal,
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ answer_id: answerId }),
+        body: JSON.stringify({ answer_id: answerId, owner_key: ownerKey() }),
       });
       if (!res.ok) throw await errorFromResponse(res);
       let body;
@@ -133,7 +137,7 @@ export function create(base) {
      * Resolves when the stream ends; rejects with ApiError on HTTP or `event: error`.
      */
     async ask({ q, k = 8, channel = 'all', from = '', to = '', history = null }, handlers, signal) {
-      const payload = { q, k, channel };
+      const payload = { q, k, channel, owner_key: ownerKey() };
       if (from) payload.from = from;
       if (to) payload.to = to;
       if (Array.isArray(history) && history.length) payload.history = history;
@@ -148,6 +152,27 @@ export function create(base) {
       await consumeAsk(res.body, handlers);
     },
   };
+}
+
+/**
+ * A per-browser key that marks the answers this browser asked for, so only the
+ * original asker can mint a share link for the whole conversation. 128 random
+ * bits, base64url. Kept in localStorage (memory only if storage is blocked);
+ * clearing recent chats does not change it.
+ */
+const OWNER_KEY = 'eo-search.owner';
+let ownerMemo = '';
+export function ownerKey() {
+  if (ownerMemo) return ownerMemo;
+  try {
+    const kept = localStorage.getItem(OWNER_KEY);
+    if (kept && /^[A-Za-z0-9_-]{22,43}$/.test(kept)) { ownerMemo = kept; return kept; }
+  } catch { /* storage blocked */ }
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  ownerMemo = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  try { localStorage.setItem(OWNER_KEY, ownerMemo); } catch { /* memory only for this session */ }
+  return ownerMemo;
 }
 
 /** Shared by the real client and the mock: dispatches SSE frames to handlers. */

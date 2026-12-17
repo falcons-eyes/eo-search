@@ -97,6 +97,8 @@ class Settings:
     answer_cache_ttl: float = field(default_factory=lambda: _float("ANSWER_CACHE_TTL", 900.0))
     answer_cache_size: int = field(default_factory=lambda: _int("ANSWER_CACHE_SIZE", 256))
     share_days: int = field(default_factory=lambda: _int("SHARE_DAYS", 30))
+    # Optional secret mixed into the stored hash of each browser's owner key (see store.owner_hash).
+    owner_key_pepper: str = field(default_factory=lambda: os.environ.get("OWNER_KEY_PEPPER", ""), repr=False)
     share_max_rows: int = field(default_factory=lambda: _int("SHARE_MAX_ROWS", 200000))
 
     # HTTP.

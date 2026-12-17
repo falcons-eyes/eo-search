@@ -197,8 +197,14 @@ def test_videos_pagination(client):
 # ---------------------------------------------------------------- threads
 
 
-def _ask(c, q, history=None, status=False):
+OWNER = "testOwnerKey_0123456789abcdef"
+OTHER = "otherOwnerKey-0123456789abcdef"
+
+
+def _ask(c, q, history=None, status=False, owner=OWNER):
     body = {"q": q}
+    if owner is not None:
+        body["owner_key"] = owner
     if history is not None:
         body["history"] = history
     return _events(c.post("/api/ask", json=body).text, status=status)
@@ -217,7 +223,7 @@ def test_thread_parent_and_turn(client):
     assert rec["turn"] == 3
     assert "parent_id" not in rec  # security L1: one answer does not point at earlier turns
     assert client.get(f"/api/answers/{a1}").json()["turn"] == 1
-    share = client.post("/api/threads", json={"answer_id": a3}).json()
+    share = client.post("/api/threads", json={"answer_id": a3, "owner_key": OWNER}).json()
     tid = share["thread_id"]
     assert share["turns"] == 3 and tid not in (a1, a2, a3)
     th = client.get(f"/api/threads/{tid}").json()
@@ -226,7 +232,7 @@ def test_thread_parent_and_turn(client):
     assert [t["turn"] for t in th["turns"]] == [1, 2, 3]
     assert set(th["turns"][0]) == set(rec)
     # Sharing the middle of a thread shares the part up to it.
-    tid2 = client.post("/api/threads", json={"answer_id": a2}).json()["thread_id"]
+    tid2 = client.post("/api/threads", json={"answer_id": a2, "owner_key": OWNER}).json()["thread_id"]
     assert [t["answer_id"] for t in client.get(f"/api/threads/{tid2}").json()["turns"]] == [a1, a2]
     assert client.get("/api/threads/doesNotExist1").status_code == 404
     assert client.get("/api/threads/bad!id").status_code == 404
@@ -239,14 +245,14 @@ def test_answer_id_does_not_open_a_thread_only_the_minted_share_id_does(client):
     for aid in (a1, a2):
         r = client.get(f"/api/threads/{aid}")
         assert r.status_code == 404 and r.json()["error"] == "not_found"
-    first = client.post("/api/threads", json={"answer_id": a2})
-    again = client.post("/api/threads", json={"answer_id": a2})
+    first = client.post("/api/threads", json={"answer_id": a2, "owner_key": OWNER})
+    again = client.post("/api/threads", json={"answer_id": a2, "owner_key": OWNER})
     assert first.status_code == 200 and first.json() == again.json()  # idempotent
     tid = first.json()["thread_id"]
     assert 12 <= len(tid) <= 16 and all(ch.isalnum() or ch in "-_" for ch in tid)
     assert client.get(f"/api/threads/{tid}").status_code == 200
     # Unknown answers, bad bodies, oversized bodies.
-    assert client.post("/api/threads", json={"answer_id": "doesNotExist1"}).status_code == 404
+    assert client.post("/api/threads", json={"answer_id": "doesNotExist1", "owner_key": OWNER}).status_code == 404
     assert client.post("/api/threads", json={"answer_id": 5}).status_code == 400
     assert client.post("/api/threads", content=b"not json", headers={"content-type": "application/json"}).status_code == 400
     big = json.dumps({"answer_id": a2, "pad": "x" * 2000})
@@ -258,10 +264,12 @@ def test_thread_shares_expire_with_answers_and_survive_restart(tmp_path):
     now = time.time()
     st.put({"answer_id": "answerOne001", "created_ts": now, "q": "질문", "channel": "all", "from": None,
             "to": None, "answer": "답", "sources": [], "followups": []})
-    tid = st.share_thread("answerOne001")["thread_id"]
+    st.put({"answer_id": "answerOne001", "created_ts": now, "q": "질문", "channel": "all", "from": None,
+            "to": None, "answer": "답", "sources": [], "followups": [], "owner_hash": "h1"})
+    tid = st.share_thread("answerOne001", "h1")["thread_id"]
     st.close()
     st = AnswerStore(str(tmp_path / "st"), days=30)  # migration is idempotent; shares kept
-    assert st.share_thread("answerOne001")["thread_id"] == tid
+    assert st.share_thread("answerOne001", "h1")["thread_id"] == tid
     assert st.shared_thread(tid)["turns"][0]["answer_id"] == "answerOne001"
     assert st.shared_thread("answerOne001") is None
     st._con.execute("UPDATE thread_shares SET created_at = ?", (int(now - 31 * 86400),))
@@ -289,7 +297,7 @@ def test_thread_truncation(tmp_path):
     for i, aid in enumerate(ids):
         st.put({"answer_id": aid, "created_ts": now - 100 + i, "q": f"q{i}", "channel": "all", "from": None,
                 "to": None, "answer": "a", "sources": [], "followups": [], "parent_id": ids[i - 1] if i else None,
-                "turn": i + 1})
+                "turn": i + 1, "owner_hash": "h1"})
     th = st.thread(ids[-1])
     assert len(th["turns"]) == 10 and th["truncated"] is True and th["turns"][-1]["answer_id"] == ids[-1]
     assert th["thread_id"] == ids[3]
@@ -329,8 +337,8 @@ def test_migration_from_v2_schema_keeps_rows_and_is_idempotent(tmp_path):
 
     st = AnswerStore(str(d))
     cols = [r[1] for r in st._con.execute("PRAGMA table_info(answers)")]
-    assert cols[-3:] == ["parent_id", "turn", "quality"]
-    assert st._con.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert cols[-4:] == ["parent_id", "turn", "quality", "owner_hash"]
+    assert st._con.execute("PRAGMA user_version").fetchone()[0] == 6
     assert st._con.execute("SELECT name FROM sqlite_master WHERE name = 'thread_shares'").fetchone()
     rec = st.get("oldAnswer002")
     assert rec["q"] == "질문2" and rec["from"] == "2020" and rec["followups"] == ["후속"]
@@ -342,7 +350,9 @@ def test_migration_from_v2_schema_keeps_rows_and_is_idempotent(tmp_path):
 
     st = AnswerStore(str(d))  # second start: nothing to migrate, nothing lost
     assert st._con.execute("SELECT COUNT(*) FROM answers").fetchone()[0] == 3
-    assert [t["answer_id"] for t in st.thread("newAnswer01")["turns"]] == ["oldAnswer002", "newAnswer01"]
+    # Rows from before v6 have no owner, so a thread never reaches past its own turn.
+    th = st.thread("newAnswer01")
+    assert [t["answer_id"] for t in th["turns"]] == ["newAnswer01"] and th["truncated"] is True
     assert st._con.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert st._con.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
     st.close()

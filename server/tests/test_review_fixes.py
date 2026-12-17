@@ -560,11 +560,12 @@ def test_sec_l4_quality_is_stored_and_returned(index_dir, tmp_path):
 
     app = _app(index_dir, tmp_path, verifiers=[partial])
     with TestClient(app) as c:
-        a1 = _events(c.post("/api/ask", json={"q": "구름빵 창업자는?"}).text)[-1][1]["answer_id"]
-        a2 = _events(c.post("/api/ask", json={"q": "그 다음은?", "history": [{"answer_id": a1}]}).text)[-1][1][
-            "answer_id"]
+        key = "c" * 28  # test owner key (low entropy on purpose)
+        a1 = _events(c.post("/api/ask", json={"q": "구름빵 창업자는?", "owner_key": key}).text)[-1][1]["answer_id"]
+        a2 = _events(c.post("/api/ask", json={"q": "그 다음은?", "history": [{"answer_id": a1}],
+                                              "owner_key": key}).text)[-1][1]["answer_id"]
         assert c.get(f"/api/answers/{a1}").json()["quality"] == "partial"
-        tid = c.post("/api/threads", json={"answer_id": a2}).json()["thread_id"]
+        tid = c.post("/api/threads", json={"answer_id": a2, "owner_key": key}).json()["thread_id"]
         assert [t["quality"] for t in c.get(f"/api/threads/{tid}").json()["turns"]] == ["partial", "partial"]
 
 
@@ -639,3 +640,114 @@ def test_rewrite_output_with_replacement_char_is_cleaned(index_dir, tmp_path):
         a1 = _events(c.post("/api/ask", json={"q": "구름빵 창업자는?"}).text)[-1][1]["answer_id"]
         ev = _events(c.post("/api/ask", json={"q": "그 다음은?", "history": [{"answer_id": a1}]}).text)
         assert ev[0][1]["search_q"] == "99도씨 째깍악어 투자"
+
+
+# ---------------------------------------------------------------- owner key (thread-share privacy)
+
+# Test owner keys: valid format, low entropy on purpose (not secrets).
+KEY_A = "a" * 22 + "-owner-A"
+KEY_B = "b" * 22 + "_owner_B"
+
+
+def _ask_id(c, q, key=None, history=None):
+    body = {"q": q}
+    if key is not None:
+        body["owner_key"] = key
+    if history:
+        body["history"] = [{"answer_id": h} for h in history]
+    ev = _events(c.post("/api/ask", json=body).text)
+    return ev[-1][1]["answer_id"], ev
+
+
+def _mint(c, aid, key=None):
+    body = {"answer_id": aid}
+    if key is not None:
+        body["owner_key"] = key
+    return c.post("/api/threads", json=body)
+
+
+def test_owner_key_required_to_mint_a_thread_share(index_dir, tmp_path):
+    with make_client(index_dir, tmp_path) as c:
+        a1, _ = _ask_id(c, "구름빵 창업자는?", KEY_A)
+        a2, _ = _ask_id(c, "그 다음은?", KEY_A, [a1])
+        for r in (_mint(c, a2), _mint(c, a2, KEY_B), _mint(c, a2, "short"), _mint(c, a2, 123)):
+            assert r.status_code == 404 and r.json()["error"] == "not_found"  # same as an unknown id
+        r = _mint(c, a2, KEY_A)
+        assert r.status_code == 200 and r.json()["turns"] == 2
+        th = c.get(f"/api/threads/{r.json()['thread_id']}").json()
+        assert [t["answer_id"] for t in th["turns"]] == [a1, a2]
+        assert all("owner_hash" not in t and "owner_key" not in t for t in th["turns"])
+        assert "owner_hash" not in c.get(f"/api/answers/{a2}").json()
+        # Answers asked without a key (NULL owner) can never be shared as a thread.
+        n1, _ = _ask_id(c, "투자 유치 이야기는?")
+        assert n1 and _mint(c, n1).status_code == 404 and _mint(c, n1, KEY_A).status_code == 404
+        # A malformed key on ask is a 400, not silently ignored.
+        assert c.post("/api/ask", json={"q": "구름빵", "owner_key": "bad key!"}).status_code == 400
+
+
+def test_foreign_ancestor_truncates_the_thread(index_dir, tmp_path):
+    with make_client(index_dir, tmp_path) as c:
+        a1, _ = _ask_id(c, "구름빵 창업자는?", KEY_A)
+        a2, _ = _ask_id(c, "그 사람은 어떻게 극복했어?", KEY_A, [a1])
+        # B continues A's answer, then shares its own leaf: A's turns stay hidden.
+        b3, _ = _ask_id(c, "그 다음에는?", KEY_B, [a1, a2])
+        r = _mint(c, b3, KEY_B)
+        assert r.status_code == 200 and r.json()["turns"] == 1
+        th = c.get(f"/api/threads/{r.json()['thread_id']}").json()
+        assert [t["answer_id"] for t in th["turns"]] == [b3] and th["truncated"] is True
+        # The walk is computed when the thread is read, not when the share was minted.
+        tid = _mint(c, a2, KEY_A).json()["thread_id"]
+        assert len(c.get(f"/api/threads/{tid}").json()["turns"]) == 2
+        c.app.state.store._con.execute("UPDATE answers SET owner_hash = NULL WHERE id = ?", (a1,))
+        th = c.get(f"/api/threads/{tid}").json()
+        assert [t["answer_id"] for t in th["turns"]] == [a2] and th["truncated"] is True
+
+
+def test_cache_hit_by_another_owner_gets_its_own_answer_id(index_dir, tmp_path):
+    llm = FakeLLM()
+    with make_client(index_dir, tmp_path, llm=llm) as c:
+        q = "구름빵 창업자는 어떻게 실패를 극복했나?"
+        a, ev_a = _ask_id(c, q, KEY_A)
+        b, ev_b = _ask_id(c, q, KEY_B)
+        assert ev_b[-1][1]["cached"] is True and llm.stream_calls == 1
+        assert b and b != a and ev_b[0][1]["answer_id"] == b
+        rec_a, rec_b = c.get(f"/api/answers/{a}").json(), c.get(f"/api/answers/{b}").json()
+        assert rec_b["turn"] == 1 and rec_b["answer"] == rec_a["answer"] and rec_b["sources"] == rec_a["sources"]
+        assert rec_b["quality"] == rec_a["quality"]
+        st = c.app.state.store
+        assert st.get(a)["owner_hash"] != st.get(b)["owner_hash"]
+        assert _mint(c, b, KEY_B).status_code == 200 and _mint(c, b, KEY_A).status_code == 404
+        assert _ask_id(c, q, KEY_B)[0] == b   # one copy per owner
+        assert _ask_id(c, q, KEY_A)[0] == a   # the owner gets the original
+        assert _ask_id(c, q)[0] == a          # no key: unchanged behaviour
+
+
+def test_migration_v6_is_idempotent(tmp_path):
+    d = tmp_path / "st"
+    st = AnswerStore(str(d))
+    assert st._con.execute("PRAGMA user_version").fetchone()[0] == 6
+    st.put({"answer_id": "keepMe000001", "created_ts": time.time(), "q": "q", "channel": "all", "from": None,
+            "to": None, "answer": "a", "sources": [], "followups": [], "owner_hash": "h"})
+    assert migrate(st._con) == []  # already current: nothing added, rows kept
+    st.close()
+    st = AnswerStore(str(d))
+    assert st.get("keepMe000001")["owner_hash"] == "h"
+    cols = [r[1] for r in st._con.execute("PRAGMA table_info(answers)")]
+    assert cols.count("owner_hash") == 1
+
+
+def test_raw_owner_key_is_never_stored_or_logged(index_dir, tmp_path, caplog):
+    state = tmp_path / "state"
+    with caplog.at_level(logging.DEBUG):
+        with make_client(index_dir, tmp_path, state_dir=str(state)) as c:
+            a1, _ = _ask_id(c, "구름빵 창업자는?", KEY_A)
+            a2, _ = _ask_id(c, "그 다음은?", KEY_A, [a1])
+            r = _mint(c, a2, KEY_A)
+            assert r.status_code == 200 and KEY_A not in r.text
+            assert _mint(c, a2, KEY_B).status_code == 404
+            c.post("/api/ask", json={"q": "구름빵", "owner_key": "bad key!" + KEY_B})
+    text = "\n".join(rec.getMessage() for rec in caplog.records)
+    for key in (KEY_A, KEY_B):
+        assert key not in text
+        for f in state.iterdir():
+            assert key.encode() not in f.read_bytes()

@@ -33,7 +33,7 @@
 // answer store, like the server. Legacy {q, a} history is accepted too, and then
 // (as on the server) the answer is not saved: answer_id is null.
 
-import { ApiError, consumeAsk } from './api.js';
+import { ApiError, consumeAsk, ownerKey } from './api.js';
 
 const NO_EVIDENCE_KO = '샘플 모드: EO 영상에서 이 질문에 답할 근거 장면을 찾지 못했어요.';
 const NO_EVIDENCE_EN = "Sample mode: no moment in EO's videos backs an answer to this question.";
@@ -483,6 +483,7 @@ export function createMock({ version = 3 } = {}) {
               answer_id, q, channel, from: from || null, to: to || null,
               created_at: new Date().toISOString(), answer, sources, followups,
             };
+            if (v3) rec.owner = ownerKey(); // what the client sends as owner_key
             if (v3 && quality !== 'ok') rec.quality = quality;
             if (v3) Object.assign(rec, { parent_id: parent, turn: parentRec ? (parentRec.turn || 1) + 1 : 1 });
             saveAnswer(rec);
@@ -499,7 +500,7 @@ export function createMock({ version = 3 } = {}) {
       if (!rec) throw notFound();
       // Like the server: a single answer never says which answer it continues
       // (no parent_id); `turn` stays. v2 has neither.
-      const { parent_id, turn, ...base } = rec; // eslint-disable-line no-unused-vars
+      const { parent_id, turn, owner, ...base } = rec; // eslint-disable-line no-unused-vars
       return v3 ? { turn: turn || 1, ...base, quality: base.quality || null } : base;
     },
 
@@ -508,7 +509,8 @@ export function createMock({ version = 3 } = {}) {
       await sleep(220, signal);
       if (!v3) throw notFound(); // v1/v2 servers have no /api/threads
       const store = loadStore();
-      if (!store[answerId]) throw notFound();
+      // Only the browser that asked may share the conversation: same 404 either way.
+      if (!store[answerId] || store[answerId].owner !== ownerKey()) throw notFound();
       const shares = loadShares();
       let tid = Object.keys(shares).find((k) => shares[k] === answerId);
       if (!tid) {
@@ -517,7 +519,8 @@ export function createMock({ version = 3 } = {}) {
         try { localStorage.setItem(SHARES_KEY, JSON.stringify(shares)); } catch { /* blocked */ }
       }
       let n = 1;
-      for (let r = store[answerId]; r && r.parent_id && store[r.parent_id] && n < 10; r = store[r.parent_id]) n += 1;
+      const me = store[answerId].owner;
+      for (let r = store[answerId]; r && r.parent_id && store[r.parent_id] && store[r.parent_id].owner === me && n < 10; r = store[r.parent_id]) n += 1;
       return { thread_id: tid, turns: n };
     },
 
@@ -531,13 +534,16 @@ export function createMock({ version = 3 } = {}) {
       if (!rec) throw notFound();
       const turns = [];
       let truncated = false;
+      const me = rec.owner;
       while (rec && turns.length < 10) {
-        // Like the server: turns carry `turn` and `quality` (null for older rows), never parent_id.
-        const { parent_id, ...pub } = rec; // eslint-disable-line no-unused-vars
+        // Like the server: turns carry `turn` and `quality` (null for older rows), never parent_id or the owner.
+        const { parent_id, owner, ...pub } = rec; // eslint-disable-line no-unused-vars
         turns.unshift({ turn: 1, ...pub, quality: rec.quality || null });
         if (!rec.parent_id) break;
         const up = store[rec.parent_id];
-        if (!up) { truncated = true; break; }
+        // An expired turn, or one asked by someone else (a chat that continued
+        // another person's shared answer): cut there.
+        if (!up || up.owner !== me) { truncated = true; break; }
         rec = up;
       }
       return { thread_id: id, truncated, turns };

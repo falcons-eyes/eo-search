@@ -48,7 +48,7 @@ from .llm import (
     trim_history,
 )
 from .resilience import Busy, SlotGate
-from .store import AnswerCache, AnswerStore, iso, new_answer_id
+from .store import OWNER_KEY_RE, AnswerCache, AnswerStore, iso, new_answer_id, owner_hash, same_owner
 from .verify import answer_verifier
 
 log = logging.getLogger("eo_search")
@@ -239,6 +239,9 @@ class AskBody(BaseModel):
     date_from: str | None = Field(default=None, alias="from", max_length=10)
     date_to: str | None = Field(default=None, alias="to", max_length=10)
     history: list[HistoryTurn] | None = Field(default=None, max_length=10)
+    # Random per-browser key (22-64 URL-safe chars). Only its hash is stored; it lets the
+    # browser share its own conversations as threads (POST /api/threads).
+    owner_key: str | None = Field(default=None, pattern=OWNER_KEY_RE.pattern)
 
 
 @dataclass
@@ -893,6 +896,7 @@ def create_app(
             return _err("not_found", 404)
         # One answer is one answer: the earlier turns are shared only via /api/threads.
         rec.pop("parent_id", None)
+        rec.pop("owner_hash", None)
         return rec
 
     @app.post("/api/threads")
@@ -914,8 +918,10 @@ def create_app(
         aid = data.get("answer_id") if isinstance(data, dict) else None
         if not isinstance(aid, str) or not aid:
             raise BadRequest("answer_id")
+        # 404 (not 403) for a missing or wrong key: whether the answer exists stays hidden.
+        owner = owner_hash(data.get("owner_key"), settings.owner_key_pepper)
         st: AnswerStore | None = app.state.store
-        res = await run_in_threadpool(st.share_thread, aid) if st is not None else None
+        res = await run_in_threadpool(st.share_thread, aid, owner) if (st is not None and owner) else None
         if res is None:
             return _err("not_found", 404)
         return res
@@ -931,6 +937,7 @@ def create_app(
         for t in res["turns"]:
             # Order is the link; a truncated thread must not hand out the id before it.
             t.pop("parent_id", None)
+            t.pop("owner_hash", None)
         return res
 
     def aux_wait() -> float:
@@ -1036,6 +1043,20 @@ def create_app(
             log.warning("answer store write failed: %s", type(e).__name__)
             return False
 
+    def own_copy(rec: dict, owner: str) -> str | None:
+        """Store a copy of a cached answer for another owner (turn 1); its id, or None.
+        Remembered per cache entry so that one browser gets one copy."""
+        copies: dict = rec.setdefault("copies", {})
+        if owner in copies:
+            return copies[owner]
+        copy = {**rec, "answer_id": new_answer_id(), "created_ts": time.time(), "parent_id": None, "turn": 1,
+                "owner_hash": owner}
+        copy.pop("copies", None)
+        new_id = copy["answer_id"] if save(copy) else None
+        if new_id and len(copies) < 64:
+            copies[owner] = new_id
+        return new_id
+
     def resolve_history(turns: list[HistoryTurn]) -> tuple[list[dict], bool, dict | None]:
         """(history for the prompt, legacy, parent record).
 
@@ -1077,6 +1098,7 @@ def create_app(
         cache_key = None if turns else (_norm_q(q), body.k, f)
         cache: AnswerCache = app.state.cache
         cached = cache.get(cache_key) if cache_key is not None else None
+        owner = owner_hash(body.owner_key, settings.owner_key_pepper)
         stats = stats_of(request)
         gate: SlotGate = app.state.llm_gate
         ticket = None
@@ -1117,7 +1139,12 @@ def create_app(
             try:
                 if cached is not None:
                     stats["cache"] = "hit"
-                    yield _sse("meta", {"answer_id": cached["answer_id"], "search_q": cached["search_q"]})
+                    cached_id = cached["answer_id"]
+                    if owner and cached_id and not same_owner(cached.get("owner_hash"), owner):
+                        # Another browser's answer: give this one its own stored copy, so that
+                        # its follow-ups and thread shares never point into someone else's.
+                        cached_id = await run_in_threadpool(own_copy, cached, owner)
+                    yield _sse("meta", {"answer_id": cached_id, "search_q": cached["search_q"]})
                     yield _sse("sources", {"sources": cached["sources"]})
                     for piece in _split_text(cached["answer"]):
                         yield _sse("token", {"t": piece})
@@ -1126,8 +1153,8 @@ def create_app(
                     if cached["followups"]:
                         yield _sse("followups", {"questions": cached["followups"]})
                     took = int((time.monotonic() - t0) * 1000)
-                    yield _sse("done", {"answer_id": cached["answer_id"], "cached": True, "took_ms": took,
-                                        "parent_id": cached.get("parent_id")})
+                    yield _sse("done", {"answer_id": cached_id, "cached": True, "took_ms": took,
+                                        "parent_id": None})
                     return
                 stats["cache"] = "miss" if cache_key is not None else "skip"
 
@@ -1208,7 +1235,7 @@ def create_app(
                     "answer_id": answer_id, "created_ts": time.time(), "q": q, "search_q": search_q,
                     "channel": body.channel, "from": body.date_from or None, "to": body.date_to or None,
                     "sources": sources, "answer": answer, "followups": followups,
-                    "parent_id": parent_id, "turn": turn,
+                    "parent_id": parent_id, "turn": turn, "owner_hash": owner,
                 }
                 for name, data in draft.events:
                     if name == "quality":
