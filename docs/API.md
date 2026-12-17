@@ -239,15 +239,30 @@ v3도 **추가만** 한다. v2 클라이언트는 그대로 동작해야 한다.
 
 응답에 `"turn": 1`(대화 안에서 몇 번째 질문인지, 1부터)과 `"quality": "ok" | "partial" | "unverified" | null`을 더한다.
 `quality`는 답변을 만들 때 보낸 `event: quality` 값이다. 이 필드가 생기기 전에 저장된 답변은 `null`이다.
-`parent_id`는 주지 않는다. 답변 하나의 링크로는 그 답변만 보이고, 앞선 질문은 `/api/threads/{id}`로 공유할 때만 보인다.
+`parent_id`는 주지 않는다. 답변 하나의 링크로는 그 답변만 보이고, 앞선 질문은 사용자가 대화 전체를 공유해 스레드 공유 ID를 만들었을 때만 보인다(아래).
 
-### GET /api/threads/{answer_id} (v3)
+### POST /api/threads (v3)
 
-`answer_id`에서 부모를 따라 올라가 대화 전체를 돌려준다. 오래된 턴부터, 최대 10턴이다.
+대화 전체를 공유할 때 부른다. 그 답변에서 끝나는 대화에 무작위 공유 ID를 발급한다.
+
+```json
+요청: {"answer_id": "<저장된 답변 ID>"}
+응답: {"thread_id": "<공유 ID, 답변 ID와 같은 문자 12~16자>", "turns": 3}
+```
+
+- 같은 `answer_id`로 다시 부르면 같은 `thread_id`를 준다.
+- 저장되지 않았거나 만료된 답변이면 `404 not_found`, 본문이 JSON이 아니거나 `answer_id`가 문자열이 아니면 `400 bad_request`.
+- 본문은 1 KB 이하(넘으면 `413 payload_too_large`)이고 `Content-Length`가 있어야 한다. `/api/answers`와 같은 요청 수 제한 묶음을 쓴다.
+- 공유 ID는 답변과 같이 30일(`SHARE_DAYS`) 뒤 지운다.
+
+### GET /api/threads/{thread_id} (v3)
+
+`POST /api/threads`로 받은 공유 ID만 받는다. 답변 ID를 넣으면 `404 not_found`다(답변 하나의 링크로 앞선 대화를 볼 수 없다).
+공유 ID가 가리키는 답변에서 부모를 따라 올라가 대화 전체를 돌려준다. 오래된 턴부터, 최대 10턴이다.
 중간 턴이 만료되었으면 거기서 끊고 `truncated: true`를 준다.
 
 ```json
-{"thread_id": "<맨 처음 answer_id>", "truncated": false,
+{"thread_id": "<공유 ID>", "truncated": false,
  "turns": [AnswerRecord, ...]}
 ```
 
@@ -291,7 +306,7 @@ v3도 **추가만** 한다. v2 클라이언트는 그대로 동작해야 한다.
 - SSE `error`의 `data`에는 `request_id`가 있다. 회로 차단기가 열려 LLM을 부르지 않은 경우 `llm_unavailable`에도 `retry_after`가 붙는다.
 - `busy`(503)는 검색 대기열이 가득 찬 경우에도 `/api/search`, `/api/videos/{id}/moments`에서 올 수 있다.
 - `/api/ready`에는 `"search": "ok" | "degraded"`가 더 있다. `degraded`는 의미 검색이 실패해 어휘 검색만 쓰는 상태다.
-- 스레드: 10턴보다 길 때도 최근 10턴만 주고 `truncated: true`다. 이때와 중간 턴이 만료된 때의 `thread_id`는 돌려준 턴 중 가장 오래된 것의 `answer_id`다. `/api/threads`는 `/api/answers`와 같은 요청 수 제한 묶음을 쓴다.
+- 스레드: 10턴보다 길 때도 최근 10턴만 주고 `truncated: true`다. `thread_id`는 언제나 요청한 공유 ID다. `/api/threads`(GET·POST)는 `/api/answers`와 같은 요청 수 제한 묶음을 쓴다.
 - `group=video`의 `total_capped`는 후보 200개 밖에 후보가 더 있을 때 `true`다. `/api/videos`의 `total_capped`는 늘 `false`다.
 - `done.parent_id`는 답변이 저장된 경우(`answer_id`가 `null`이 아님)에만 값이 있다.
 - 색인이 아직 올라오지 않았으면 검색·답변·영상 API는 `503 unavailable`과 `Retry-After`를 준다.

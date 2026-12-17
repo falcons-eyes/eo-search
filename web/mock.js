@@ -5,7 +5,8 @@
 //
 // ?mock=1 speaks v3: pagination fields (total / total_capped / next_offset),
 // `status` events and `: ping` comments on /api/ask, `busy` errors, and
-// /api/threads. ?mock=v2 drops all of that (no total, offset ≤ 50, threads 404)
+// /api/threads (POST mints a share id; GET takes share ids only, answer ids 404).
+// ?mock=v2 drops all of that (no total, offset ≤ 50, threads 404)
 // so the client's fallbacks can be exercised. ?mock=v1 imitates the v1 server:
 // /api/meta, /api/videos*, /api/answers, /api/suggest return 404, search ignores
 // the v2 parameters, and /api/ask sends only `sources` / `token` / `done`.
@@ -287,6 +288,10 @@ function saveAnswer(rec) {
     localStorage.setItem(STORE_KEY, JSON.stringify(all));
   } catch { /* storage may be blocked */ }
 }
+const SHARES_KEY = 'eo-search.mock-threads'; // minted share id -> last answer id
+function loadShares() {
+  try { return JSON.parse(localStorage.getItem(SHARES_KEY) || '{}') || {}; } catch { return {}; }
+}
 const busySeen = new Map(); // question -> attempts (the busy triggers fail only once)
 function newId() {
   const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
@@ -498,11 +503,31 @@ export function createMock({ version = 3 } = {}) {
       return v3 ? { turn: turn || 1, ...base, quality: base.quality || null } : base;
     },
 
+    /** POST /api/threads: mint a share id for the conversation ending at answer_id (idempotent). */
+    async createThread(answerId, signal) {
+      await sleep(220, signal);
+      if (!v3) throw notFound(); // v1/v2 servers have no /api/threads
+      const store = loadStore();
+      if (!store[answerId]) throw notFound();
+      const shares = loadShares();
+      let tid = Object.keys(shares).find((k) => shares[k] === answerId);
+      if (!tid) {
+        tid = `thr${newId().slice(4)}`;
+        shares[tid] = answerId;
+        try { localStorage.setItem(SHARES_KEY, JSON.stringify(shares)); } catch { /* blocked */ }
+      }
+      let n = 1;
+      for (let r = store[answerId]; r && r.parent_id && store[r.parent_id] && n < 10; r = store[r.parent_id]) n += 1;
+      return { thread_id: tid, turns: n };
+    },
+
+    /** GET /api/threads/{thread_id}: minted share ids only; a plain answer id is a 404. */
     async thread(id, signal) {
       await sleep(300, signal);
       if (!v3) throw notFound(); // v1/v2 servers have no /api/threads
       const store = loadStore();
-      let rec = store[id] || canned(id);
+      const answerId = loadShares()[id];
+      let rec = answerId ? store[answerId] : null;
       if (!rec) throw notFound();
       const turns = [];
       let truncated = false;
@@ -515,7 +540,7 @@ export function createMock({ version = 3 } = {}) {
         if (!up) { truncated = true; break; }
         rec = up;
       }
-      return { thread_id: turns[0].answer_id, truncated, turns };
+      return { thread_id: id, truncated, turns };
     },
 
     async videos({ channel = 'all', from = '', to = '', q = '', sort = 'newest', limit = 24, offset = 0 }, signal) {

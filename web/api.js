@@ -105,7 +105,21 @@ export function create(base) {
 
     answer: (id, signal) => getJSON(base, `/api/answers/${encodeURIComponent(id)}`, null, signal),
     /** v3: the whole conversation ending at this answer. v2 servers answer 404. */
+    /** GET a shared conversation by its minted share id (never an answer id). */
     thread: (id, signal) => getJSON(base, `/api/threads/${encodeURIComponent(id)}`, null, signal),
+    /** Mint (idempotently) a share id for the conversation ending at answer_id: {thread_id, turns}. */
+    async createThread(answerId, signal) {
+      const res = await doFetch(joinUrl(base, '/api/threads'), {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ answer_id: answerId }),
+      });
+      if (!res.ok) throw await errorFromResponse(res);
+      let body;
+      try { body = await res.json(); } catch { throw new ApiError('http', 'bad json'); }
+      return body;
+    },
     videos: ({ channel = 'all', from = '', to = '', q = '', sort = '', limit = 24, offset = 0 }, signal) =>
       getJSON(base, '/api/videos', { channel, from, to, q, sort, limit, offset: offset || '' }, signal),
     video: (id, signal) => getJSON(base, `/api/videos/${encodeURIComponent(id)}`, null, signal),

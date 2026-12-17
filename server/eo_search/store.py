@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 log = logging.getLogger("eo_search.store")
 
 ANSWER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,16}$")
+THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{12,16}$")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS answers (
@@ -46,7 +47,18 @@ V3_COLUMNS = (
     ("turn", "INTEGER NOT NULL DEFAULT 1"),
     ("quality", "TEXT"),
 )
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+# v5: share ids for whole conversations. An answer id shows only that answer; the earlier
+#     turns are reachable only through a thread_id minted when the user shares the thread.
+THREAD_SHARES = """
+CREATE TABLE IF NOT EXISTS thread_shares (
+  thread_id TEXT PRIMARY KEY,
+  answer_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS thread_shares_answer ON thread_shares(answer_id);
+CREATE INDEX IF NOT EXISTS thread_shares_created ON thread_shares(created_at);
+"""
 QUALITY_LABELS = frozenset({"ok", "partial", "unverified", "no_evidence"})
 MAX_THREAD_TURNS = 10
 
@@ -55,6 +67,10 @@ _COLS = "id, created_at, q, channel, date_from, date_to, answer, sources, follow
 
 def new_answer_id() -> str:
     return secrets.token_urlsafe(8)  # 11 chars of [A-Za-z0-9_-]
+
+
+def new_thread_id() -> str:
+    return secrets.token_urlsafe(9)  # 12 chars of [A-Za-z0-9_-]
 
 
 def iso(ts: float) -> str:
@@ -77,6 +93,9 @@ def migrate(con: sqlite3.Connection) -> list[str]:
             if name not in have:
                 con.execute(f"ALTER TABLE answers ADD COLUMN {name} {decl}")
                 added.append(name)
+        for stmt in THREAD_SHARES.split(";"):
+            if stmt.strip():
+                con.execute(stmt)  # IF NOT EXISTS: no-op on a current database
         if con.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
             con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         con.execute("COMMIT")
@@ -119,8 +138,10 @@ class AnswerStore:
     def purge(self) -> int:
         """Delete expired rows (and the oldest beyond max_rows). Returns rows deleted."""
         with self._lock:
-            cur = self._con.execute("DELETE FROM answers WHERE created_at < ?", (int(time.time() - self.ttl),))
+            cutoff = int(time.time() - self.ttl)
+            cur = self._con.execute("DELETE FROM answers WHERE created_at < ?", (cutoff,))
             deleted = max(0, cur.rowcount)
+            self._con.execute("DELETE FROM thread_shares WHERE created_at < ?", (cutoff,))
             n = self._con.execute("SELECT COUNT(*) FROM answers").fetchone()[0]
             if n > self.max_rows:
                 cur = self._con.execute(
@@ -166,8 +187,66 @@ class AnswerStore:
         with self._lock:
             return self._get_locked(answer_id)
 
+    def share_thread(self, answer_id: str, max_turns: int = MAX_THREAD_TURNS) -> dict | None:
+        """Mint (or return the existing) share id for the conversation ending at answer_id:
+        {"thread_id", "turns"}. None if the answer is unknown or expired. Idempotent."""
+        if not ANSWER_ID_RE.match(answer_id or ""):
+            return None
+        with self._lock:
+            chain = self._chain_locked(answer_id, max_turns)
+            if chain is None:
+                return None
+            cutoff = int(time.time() - self.ttl)
+            row = self._con.execute(
+                "SELECT thread_id FROM thread_shares WHERE answer_id = ? AND created_at >= ?",
+                (answer_id, cutoff)).fetchone()
+            if row is None:
+                tid = new_thread_id()
+                # REPLACE also clears an expired share of the same answer (unique answer_id).
+                self._con.execute("INSERT OR REPLACE INTO thread_shares (thread_id, answer_id, created_at) "
+                                  "VALUES (?,?,?)", (tid, answer_id, int(time.time())))
+            else:
+                tid = row[0]
+        return {"thread_id": tid, "turns": len(chain[0])}
+
+    def shared_thread(self, thread_id: str, max_turns: int = MAX_THREAD_TURNS) -> dict | None:
+        """The conversation behind a share id (see share_thread). Plain answer ids are not
+        accepted. None if unknown or expired."""
+        if not THREAD_ID_RE.match(thread_id or ""):
+            return None
+        with self._lock:
+            row = self._con.execute(
+                "SELECT answer_id FROM thread_shares WHERE thread_id = ? AND created_at >= ?",
+                (thread_id, int(time.time() - self.ttl))).fetchone()
+            chain = self._chain_locked(row[0], max_turns) if row is not None else None
+        if chain is None:
+            return None
+        turns, truncated = chain
+        return {"thread_id": thread_id, "truncated": truncated, "turns": turns}
+
+    def _chain_locked(self, answer_id: str, max_turns: int) -> tuple[list[dict], bool] | None:
+        cur = self._get_locked(answer_id)
+        if cur is None:
+            return None
+        chain, seen, truncated = [cur], {cur["answer_id"]}, False
+        while cur["parent_id"]:
+            if len(chain) >= max_turns:
+                truncated = True
+                break
+            pid = cur["parent_id"]
+            parent = self._get_locked(pid) if pid not in seen and ANSWER_ID_RE.match(pid) else None
+            if parent is None:
+                truncated = True
+                break
+            seen.add(pid)
+            chain.append(parent)
+            cur = parent
+        chain.reverse()
+        return chain, truncated
+
     def thread(self, answer_id: str, max_turns: int = MAX_THREAD_TURNS) -> dict | None:
-        """The conversation that ends at `answer_id`, oldest turn first, at most max_turns.
+        """Internal: the conversation that ends at `answer_id`, oldest turn first, at most
+        max_turns. Not served by the API (see shared_thread).
 
         `truncated` is true when an earlier turn has expired or the chain is longer than
         max_turns. None if `answer_id` itself is unknown or expired.
@@ -175,23 +254,10 @@ class AnswerStore:
         if not ANSWER_ID_RE.match(answer_id or ""):
             return None
         with self._lock:
-            cur = self._get_locked(answer_id)
-            if cur is None:
-                return None
-            chain, seen, truncated = [cur], {cur["answer_id"]}, False
-            while cur["parent_id"]:
-                if len(chain) >= max_turns:
-                    truncated = True
-                    break
-                pid = cur["parent_id"]
-                parent = self._get_locked(pid) if pid not in seen and ANSWER_ID_RE.match(pid) else None
-                if parent is None:
-                    truncated = True
-                    break
-                seen.add(pid)
-                chain.append(parent)
-                cur = parent
-        chain.reverse()
+            res = self._chain_locked(answer_id, max_turns)
+        if res is None:
+            return None
+        chain, truncated = res
         return {"thread_id": chain[0]["answer_id"], "truncated": truncated, "turns": chain}
 
     def ping(self) -> bool:

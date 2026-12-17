@@ -311,6 +311,15 @@ class LLMError(Exception):
     """Raised for any upstream failure; the message is safe to log, not to show."""
 
 
+# U+FFFD (a broken UTF-8 boundary upstream) and control characters other than tab and
+# newline never belong in model text shown to users or used as a search query.
+_BAD_CHARS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffd]")
+
+
+def clean_model_text(text: str) -> str:
+    return _BAD_CHARS.sub("", text)
+
+
 class LLMClient:
     """OpenAI-compatible chat client with explicit timeouts, one early retry and a breaker.
 
@@ -480,6 +489,9 @@ class LLMClient:
                     raise LLMError("total timeout") from None
                 if resp.status_code != 200:
                     raise self._status_error(resp.status_code)
+                # SSE is UTF-8 by definition; aiter_lines decodes incrementally, so a character
+                # split across network chunks is reassembled (never decode chunks one by one).
+                resp.encoding = "utf-8"
                 lines = resp.aiter_lines()
                 while True:
                     now = loop.time()
@@ -502,7 +514,9 @@ class LLMClient:
                     if data == "[DONE]":
                         return
                     try:
-                        obj = json.loads(data)
+                        # strict=False: a raw control character inside a string must not drop
+                        # the whole chunk; clean_model_text removes it below.
+                        obj = json.loads(data, strict=False)
                     except ValueError:
                         continue
                     if not isinstance(obj, dict):
@@ -517,6 +531,8 @@ class LLMClient:
                         if not isinstance(delta, (dict, type(None))) or not isinstance(choice, dict):
                             raise LLMUpstreamError("malformed stream")
                         piece = (delta or {}).get("content")
+                        if isinstance(piece, str):
+                            piece = clean_model_text(piece)
                         if piece and isinstance(piece, str):
                             got = True
                             yield piece
@@ -562,7 +578,7 @@ class LLMClient:
             text = msg.get("content") if isinstance(msg, dict) else None
             if not isinstance(text, str):
                 text = ""
-            return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+            return clean_model_text(re.sub(r"<think>.*?</think>", "", text, flags=re.S)).strip()
 
         try:
             text = await asyncio.wait_for(call(), timeout=timeout)

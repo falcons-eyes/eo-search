@@ -564,7 +564,8 @@ def test_sec_l4_quality_is_stored_and_returned(index_dir, tmp_path):
         a2 = _events(c.post("/api/ask", json={"q": "그 다음은?", "history": [{"answer_id": a1}]}).text)[-1][1][
             "answer_id"]
         assert c.get(f"/api/answers/{a1}").json()["quality"] == "partial"
-        assert [t["quality"] for t in c.get(f"/api/threads/{a2}").json()["turns"]] == ["partial", "partial"]
+        tid = c.post("/api/threads", json={"answer_id": a2}).json()["thread_id"]
+        assert [t["quality"] for t in c.get(f"/api/threads/{tid}").json()["turns"]] == ["partial", "partial"]
 
 
 def test_sec_l4_migration_adds_quality_and_keeps_rows(tmp_path):
@@ -603,3 +604,38 @@ def test_sec_i1_unhandled_error_log_uses_the_route_template(index_dir, tmp_path,
     assert r.status_code == 500
     text = "\n".join(rec.getMessage() for rec in caplog.records)
     assert "secretAnswer1" not in text and "/api/answers/{answer_id}" in text
+
+
+# ---------------------------------------------------------------- U+FFFD / control characters
+
+
+def test_model_text_is_cleaned_in_stream_and_complete():
+    sse = ('data: {"choices":[{"delta":{"content":"99도씨 \ufffd째깍"}}]}\n\n'
+           'data: {"choices":[{"delta":{"content":"악어\u0007 \ufffd"}}]}\n\n'
+           'data: [DONE]\n\n').encode("utf-8")
+    c = _llm(lambda request: httpx.Response(200, content=sse, headers={"content-type": "text/event-stream"}))
+    assert "".join(asyncio.run(_drain(c))) == "99도씨 째깍악어 "
+    c = _llm(lambda request: httpx.Response(200, json={"choices": [{"message": {"content": "토스\ufffd 규제\x00"}}]}))
+    assert asyncio.run(c.complete([{"role": "user", "content": "q"}])) == "토스 규제"
+
+
+def test_multibyte_character_split_across_network_chunks_is_reassembled():
+    body = 'data: {"choices":[{"delta":{"content":"째깍악어"}}]}\n\ndata: [DONE]\n\n'.encode("utf-8")
+    cut = body.index("깍".encode("utf-8")) + 1  # inside the 3-byte character
+
+    class Split(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield body[:cut]
+            await asyncio.sleep(0.01)
+            yield body[cut:]
+
+    c = _llm(lambda request: httpx.Response(200, stream=Split()))  # no charset in the headers
+    assert "".join(asyncio.run(_drain(c))) == "째깍악어"
+
+
+def test_rewrite_output_with_replacement_char_is_cleaned(index_dir, tmp_path):
+    llm = FakeLLM(rewrite="99도씨 \ufffd째깍악어 투자")
+    with make_client(index_dir, tmp_path, llm=llm) as c:
+        a1 = _events(c.post("/api/ask", json={"q": "구름빵 창업자는?"}).text)[-1][1]["answer_id"]
+        ev = _events(c.post("/api/ask", json={"q": "그 다음은?", "history": [{"answer_id": a1}]}).text)
+        assert ev[0][1]["search_q"] == "99도씨 째깍악어 투자"

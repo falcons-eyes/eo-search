@@ -1056,6 +1056,9 @@ body[data-view="video"] .content { max-width: 960px; width: 100%; }
 .share-opt label { display: grid; gap: 1px; cursor: pointer; }
 .share-label { color: var(--head); font-size: var(--fs-sm); font-weight: 500; }
 .share-hint { color: var(--muted); font-size: var(--fs-2xs); }
+.share-error { color: var(--danger); font-size: var(--fs-xs); }
+.share-error:empty { display: none; }
+.turn-gone { color: var(--muted); font-size: var(--fs-sm); }
 
 /* Moment strips (cited, related) */
 .route, .related { display: grid; gap: 10px; min-width: 0; }

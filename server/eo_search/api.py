@@ -37,6 +37,7 @@ from .llm import (
     LLMClient,
     LLMError,
     build_messages,
+    clean_model_text,
     expand_query,
     expansion_messages,
     followup_messages,
@@ -61,6 +62,7 @@ MAX_K_SEARCH = 30
 # v3: pages are slices of a POOL-sized candidate list (index.POOL = 200).
 MAX_OFFSET = POOL - 10          # 190
 MAX_GROUP_OFFSET = 90
+MAX_SHARE_BODY = 1024  # POST /api/threads
 READY_TTL = 2.0  # seconds between real index/store probes for /api/ready
 MAX_VIDEOS_LIMIT = 60
 MAX_SUGGEST_Q = 50
@@ -473,7 +475,8 @@ def _split_text(text: str, parts: int = 4) -> list[str]:
 
 
 def _clean_rewrite(text: str) -> str:
-    line = next((ln.strip() for ln in (text or "").splitlines() if ln.strip()), "")
+    text = clean_model_text(text or "")
+    line = next((" ".join(ln.split()) for ln in text.splitlines() if ln.strip()), "")
     line = re.sub(r"^(?:query|search query|검색어)\s*[:：]\s*", "", line, flags=re.I)
     line = line.strip().strip('"\'“”‘’`').strip()
     if not (1 <= len(line) <= 300) or has_foreign(line):
@@ -892,12 +895,37 @@ def create_app(
         rec.pop("parent_id", None)
         return rec
 
-    @app.get("/api/threads/{answer_id}")
-    async def thread(request: Request, answer_id: str):
+    @app.post("/api/threads")
+    async def share_thread(request: Request):
+        """Mint (idempotently) a share id for the conversation ending at an answer. Only
+        these ids open a whole thread; a plain answer id shows that one answer only."""
+        if (r := rate_limited(request, "answers", settings.rate_get_per_min)) is not None:
+            return r
+        try:
+            too_big = int(request.headers.get("content-length") or 0) > MAX_SHARE_BODY
+        except ValueError:
+            too_big = True
+        if too_big:
+            return _err("payload_too_large", 413)
+        try:
+            data = json.loads(await request.body())
+        except ValueError:
+            raise BadRequest("body") from None
+        aid = data.get("answer_id") if isinstance(data, dict) else None
+        if not isinstance(aid, str) or not aid:
+            raise BadRequest("answer_id")
+        st: AnswerStore | None = app.state.store
+        res = await run_in_threadpool(st.share_thread, aid) if st is not None else None
+        if res is None:
+            return _err("not_found", 404)
+        return res
+
+    @app.get("/api/threads/{thread_id}")
+    async def thread(request: Request, thread_id: str):
         if (r := rate_limited(request, "answers", settings.rate_get_per_min)) is not None:
             return r
         st: AnswerStore | None = app.state.store
-        res = await run_in_threadpool(st.thread, answer_id) if st is not None else None
+        res = await run_in_threadpool(st.shared_thread, thread_id) if st is not None else None
         if res is None:
             return _err("not_found", 404)
         for t in res["turns"]:
@@ -949,7 +977,7 @@ def create_app(
             except LLMError as e:
                 log.info("expansion skipped: %s", e)
                 return "", False
-        return parse_expansion(text, lang, search_q), True
+        return parse_expansion(clean_model_text(text), lang, search_q), True
 
     async def make_followups(q: str, answer: str, titles: list[str], lang: str) -> list[str]:
         llm = app.state.llm
@@ -965,7 +993,7 @@ def create_app(
             except LLMError as e:
                 log.info("followups skipped: %s", e)
                 return []
-        return parse_followups(text, lang, question=q)
+        return parse_followups(clean_model_text(text), lang, question=q)
 
     def make_repair(lang: str):
         # Called only while the answer stream holds an LLM slot, at most

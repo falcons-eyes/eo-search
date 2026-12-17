@@ -217,15 +217,57 @@ def test_thread_parent_and_turn(client):
     assert rec["turn"] == 3
     assert "parent_id" not in rec  # security L1: one answer does not point at earlier turns
     assert client.get(f"/api/answers/{a1}").json()["turn"] == 1
-    th = client.get(f"/api/threads/{a3}").json()
-    assert th["thread_id"] == a1 and th["truncated"] is False
+    share = client.post("/api/threads", json={"answer_id": a3}).json()
+    tid = share["thread_id"]
+    assert share["turns"] == 3 and tid not in (a1, a2, a3)
+    th = client.get(f"/api/threads/{tid}").json()
+    assert th["thread_id"] == tid and th["truncated"] is False
     assert [t["answer_id"] for t in th["turns"]] == [a1, a2, a3]
     assert [t["turn"] for t in th["turns"]] == [1, 2, 3]
     assert set(th["turns"][0]) == set(rec)
-    # The middle of a thread returns the part up to it.
-    assert [t["answer_id"] for t in client.get(f"/api/threads/{a2}").json()["turns"]] == [a1, a2]
+    # Sharing the middle of a thread shares the part up to it.
+    tid2 = client.post("/api/threads", json={"answer_id": a2}).json()["thread_id"]
+    assert [t["answer_id"] for t in client.get(f"/api/threads/{tid2}").json()["turns"]] == [a1, a2]
     assert client.get("/api/threads/doesNotExist1").status_code == 404
     assert client.get("/api/threads/bad!id").status_code == 404
+
+
+def test_answer_id_does_not_open_a_thread_only_the_minted_share_id_does(client):
+    """Privacy: an answer id (a "this answer only" link) must not expose earlier turns."""
+    a1 = _ask(client, "구름빵 창업자는 누구인가요?")[-1][1]["answer_id"]
+    a2 = _ask(client, "그 사람은 어떻게 극복했어?", [{"answer_id": a1}])[-1][1]["answer_id"]
+    for aid in (a1, a2):
+        r = client.get(f"/api/threads/{aid}")
+        assert r.status_code == 404 and r.json()["error"] == "not_found"
+    first = client.post("/api/threads", json={"answer_id": a2})
+    again = client.post("/api/threads", json={"answer_id": a2})
+    assert first.status_code == 200 and first.json() == again.json()  # idempotent
+    tid = first.json()["thread_id"]
+    assert 12 <= len(tid) <= 16 and all(ch.isalnum() or ch in "-_" for ch in tid)
+    assert client.get(f"/api/threads/{tid}").status_code == 200
+    # Unknown answers, bad bodies, oversized bodies.
+    assert client.post("/api/threads", json={"answer_id": "doesNotExist1"}).status_code == 404
+    assert client.post("/api/threads", json={"answer_id": 5}).status_code == 400
+    assert client.post("/api/threads", content=b"not json", headers={"content-type": "application/json"}).status_code == 400
+    big = json.dumps({"answer_id": a2, "pad": "x" * 2000})
+    assert client.post("/api/threads", content=big, headers={"content-type": "application/json"}).status_code == 413
+
+
+def test_thread_shares_expire_with_answers_and_survive_restart(tmp_path):
+    st = AnswerStore(str(tmp_path / "st"), days=30)
+    now = time.time()
+    st.put({"answer_id": "answerOne001", "created_ts": now, "q": "질문", "channel": "all", "from": None,
+            "to": None, "answer": "답", "sources": [], "followups": []})
+    tid = st.share_thread("answerOne001")["thread_id"]
+    st.close()
+    st = AnswerStore(str(tmp_path / "st"), days=30)  # migration is idempotent; shares kept
+    assert st.share_thread("answerOne001")["thread_id"] == tid
+    assert st.shared_thread(tid)["turns"][0]["answer_id"] == "answerOne001"
+    assert st.shared_thread("answerOne001") is None
+    st._con.execute("UPDATE thread_shares SET created_at = ?", (int(now - 31 * 86400),))
+    st.purge()
+    assert st._con.execute("SELECT COUNT(*) FROM thread_shares").fetchone()[0] == 0
+    assert st.shared_thread(tid) is None
 
 
 def test_parent_must_be_a_stored_answer(client):
@@ -288,7 +330,8 @@ def test_migration_from_v2_schema_keeps_rows_and_is_idempotent(tmp_path):
     st = AnswerStore(str(d))
     cols = [r[1] for r in st._con.execute("PRAGMA table_info(answers)")]
     assert cols[-3:] == ["parent_id", "turn", "quality"]
-    assert st._con.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert st._con.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert st._con.execute("SELECT name FROM sqlite_master WHERE name = 'thread_shares'").fetchone()
     rec = st.get("oldAnswer002")
     assert rec["q"] == "질문2" and rec["from"] == "2020" and rec["followups"] == ["후속"]
     assert rec["parent_id"] is None and rec["turn"] == 1
@@ -603,7 +646,7 @@ def test_search_busy_is_503(index_dir, tmp_path):
         assert r.status_code == 503 and r.json()["error"] == "busy" and int(r.headers["retry-after"]) >= 1
 
 
-@pytest.mark.parametrize("path", ["/api/threads/abcdefghijk"])
+@pytest.mark.parametrize("path", ["/api/threads/abcdefghijkl"])
 def test_threads_rate_limited(index_dir, tmp_path, path):
     with make_client(index_dir, tmp_path, rate_get_per_min=2) as c:
         codes = [c.get(path).status_code for _ in range(3)]

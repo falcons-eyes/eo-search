@@ -68,6 +68,7 @@ const finePointer = window.matchMedia('(pointer: fine)');
 // they never re-spend an LLM call.
 // ---------------------------------------------------------------------------
 const ID_RE = /^[A-Za-z0-9_-]{10,16}$/;
+const THREAD_RE = /^[A-Za-z0-9_-]{8,64}$/; // minted share ids (POST /api/threads)
 const VID_RE = /^[A-Za-z0-9_-]{6,32}$/;
 const YEAR_RE = /^\d{4}$/;
 const MAX_PAGE = 20; // search: the server caps offsets
@@ -97,7 +98,7 @@ function readRoute(search = location.search) {
     r.p = Math.min(LIB_MAX_PAGE, r.p);
     r.lq = (p.get('lq') || '').trim().slice(0, 100);
     if (r.sort === 'relevance') r.sort = 'newest';
-  } else if (ID_RE.test(th)) {
+  } else if (THREAD_RE.test(th)) {
     r.view = 'answer';
     r.th = th;
   } else if (ID_RE.test(a)) {
@@ -514,7 +515,7 @@ function convoHref(c) {
   const last = convos.lastAnswer(c);
   if (!last) return '';
   const first = c.turns.length === 1;
-  return first ? buildUrl({ view: 'ask', q: c.turns[0].q, ch: 'all', a: last }) : buildUrl({ view: 'answer', th: last });
+  return first ? buildUrl({ view: 'ask', q: c.turns[0].q, ch: 'all', a: last }) : buildUrl({ view: 'answer', a: last });
 }
 
 /** The recent-chat list, for home (a section) or the chat view (a panel). */
@@ -568,8 +569,7 @@ function recentSection({ where }) {
 
 function persistConvo() {
   if (!snapshot || snapshot.kind !== 'thread' || !snapshot.convoId) return;
-  const prefix = Array.isArray(snapshot.storedPrefix) ? snapshot.storedPrefix : [];
-  const turns = [...prefix, ...snapshot.turns.filter((x) => x.q).map((x) => ({ q: x.q, a: x.answer_id || null }))];
+  const turns = snapshot.turns.filter((x) => x.q).map((x) => ({ q: x.q, a: x.answer_id || null }));
   convos.save({ id: snapshot.convoId, title: turns[0] ? turns[0].q : '', turns });
   // Keep the bar in step (the first saved answer adds the "최근 대화" button),
   // without stealing focus from wherever it is.
@@ -621,6 +621,7 @@ function focusAfterSend(turn) {
 
 function recordToTurn(body, fallback = {}) {
   if (!body || typeof body !== 'object') return null;
+  if (THREADS === null && Object.prototype.hasOwnProperty.call(body, 'turn')) THREADS = true; // a v3 record
   const id = typeof body.answer_id === 'string' && ID_RE.test(body.answer_id) ? body.answer_id : '';
   const turn = newTurn(String(body.q || fallback.q || '').slice(0, 500), { ch: 'all', from: '', to: '' });
   Object.assign(turn, {
@@ -638,59 +639,80 @@ function recordToTurn(body, fallback = {}) {
   return turn.q ? turn : null;
 }
 
-/** ?a=<id> (one answer) or ?t=<id> (the whole thread, v3; one answer on v2). */
+/**
+ * ?t=<share id>: a conversation someone shared. GET /api/threads takes minted
+ * share ids only, so there is no fallback to /api/answers.
+ * ?a=<answer id>: one answer. When this browser's recent chats hold that answer
+ * inside a conversation, the turns up to it are restored from local data: each
+ * stored answer id comes from /api/answers, and a turn whose answer is gone
+ * keeps its question. /api/threads is never called with an answer id.
+ */
 async function loadRecorded(r) {
-  const id = r.th || r.a;
-  const known = convos.findByAnswer(id);
-  snapshot = { kind: 'thread', turns: [], convoId: known ? known.id : convos.newId(), truncated: false, parentLink: '' };
-  const ph = newTurn(r.q || '…', r);
-  ph.shared = true;
+  const known = r.a ? convos.findByAnswer(r.a) : null;
+  const at = known ? known.turns.findIndex((x) => x.a === r.a) : -1;
+  // Keep writing to the same recent chat only when this is its newest saved turn.
+  const same = known && at >= 0 && known.turns.slice(at + 1).every((x) => !x.a);
+  snapshot = {
+    kind: 'thread', turns: [], convoId: same ? known.id : convos.newId(), truncated: false, parentLink: '',
+    local: known && at >= 0 ? known.turns.slice(0, at + 1) : null,
+  };
+  const ph = newTurn(r.q || (snapshot.local ? snapshot.local[at].q : '') || '…', r);
+  ph.shared = !snapshot.local;
   snapshot.turns.push(ph);
   renderThread();
   await fetchRecorded(snapshot, r);
 }
 
+const LOCAL_FETCH = 3; // answers fetched at once when restoring a conversation
+
 async function fetchRecorded(s, r) {
-  const id = r.th || r.a;
   const ph = s.turns[0];
   const ctrl = newController();
+  const { signal } = ctrl;
   recordLoading = s;
   setBusyUi();
   ph.phase = 'loading';
   ph.stages = ['searching'];
+  ph.missingKind = r.th ? 'thread' : 'answer';
   paintTurn(ph);
   try {
-    let records = null;
+    let turns = [];
     let truncated = false;
     if (r.th) {
-      try {
-        const body = await backend.thread(id, ctrl.signal);
-        THREADS = true;
-        records = body && Array.isArray(body.turns) ? body.turns.slice(-10) : null;
-        truncated = !!(body && body.truncated === true);
-      } catch (err) {
-        // v2 servers have no /api/threads: fall back to the single answer.
-        if (!(err instanceof ApiError && err.kind === 'not_found')) throw err;
-        // A 404 can mean "no such thread" on v3 too; only say "no threads" if we never saw one.
-        if (THREADS === null) THREADS = false;
+      const body = await backend.thread(r.th, signal);
+      THREADS = true;
+      const records = body && Array.isArray(body.turns) ? body.turns.slice(-10) : [];
+      truncated = !!(body && body.truncated === true);
+      turns = records.map((x) => recordToTurn(x, r)).filter(Boolean);
+    } else if (s.local && s.local.length) {
+      // Restore our own conversation from local data. The answer the URL
+      // names must load; an earlier one that is gone keeps its question.
+      const local = s.local;
+      const got = new Array(local.length);
+      for (let i = 0; i < local.length; i += LOCAL_FETCH) {
+        await Promise.all(local.slice(i, i + LOCAL_FETCH).map(async (x, j) => {
+          const k = i + j;
+          if (!x.a) { got[k] = null; return; }
+          try {
+            got[k] = await backend.answer(x.a, signal);
+          } catch (err) {
+            if (k === local.length - 1 || (err && err.name === 'AbortError')) throw err;
+            got[k] = null;
+          }
+        }));
       }
+      turns = local.map((x, k) => {
+        const turn = got[k] ? recordToTurn(got[k], { q: x.q }) : goneTurn(x.q);
+        if (turn) turn.shared = false;
+        return turn;
+      }).filter(Boolean);
+    } else {
+      turns = [recordToTurn(await backend.answer(r.a, signal), r)].filter(Boolean);
     }
-    const single = !records || !records.length;
-    if (single) records = [await backend.answer(id, ctrl.signal)];
     if (snapshot !== s) return;
-    const turns = records.map((x) => recordToTurn(x, r)).filter(Boolean);
-    if (!turns.length) throw new ApiError('not_found');
+    if (!turns.length || turns[turns.length - 1].phase !== 'done') throw new ApiError('not_found');
     s.turns = turns;
-    // Without /api/threads (v2) only this answer comes back. Keep the stored
-    // earlier turns of a recent chat, so continuing it doesn't erase them.
-    s.storedPrefix = [];
-    if (single) {
-      const known = convos.findByAnswer(id);
-      const at = known ? known.turns.findIndex((x) => x.a === id) : -1;
-      if (known && known.id === s.convoId && at > 0) s.storedPrefix = known.turns.slice(0, at);
-    }
     s.truncated = truncated;
-    // A single shared answer shares only itself: no link to the conversation before it.
     s.parentLink = '';
     const last = turns[turns.length - 1];
     document.title = `${last.q} · ${t('brand')}`;
@@ -707,7 +729,7 @@ async function fetchRecorded(s, r) {
     } else {
       ph.phase = 'missing';
     }
-    paintTurn(ph);
+    paintTurn(ph); // its notice is role=alert
   } finally {
     controllers.delete(ctrl);
     if (recordLoading === s) {
@@ -718,6 +740,13 @@ async function fetchRecorded(s, r) {
       if (snapshot === s && last && refs.has(last.id) && last.phase === 'done') paintTurn(last);
     }
   }
+}
+
+/** A turn of our own conversation whose stored answer is gone: its question stays. */
+function goneTurn(q) {
+  const turn = newTurn(String(q || '').slice(0, 500), { ch: 'all', from: '', to: '' });
+  turn.phase = 'gone';
+  return turn;
 }
 
 /**
@@ -865,7 +894,7 @@ function finishTurn(turn) {
   const last = turns[turns.length - 1] === turn;
   if (last && turn.answer_id && F.share && !turn.stopped && !turn.streamError && isChatView()) {
     if (turns.length === 1) retitleUrl({ view: 'ask', q: turn.q, ch: turn.f.ch, from: turn.f.from, to: turn.f.to, a: turn.answer_id });
-    else retitleUrl({ view: 'answer', th: turn.answer_id });
+    else retitleUrl({ view: 'answer', a: turn.answer_id }); // own chat: ?a=, restored from local data
   }
 }
 
@@ -1194,8 +1223,8 @@ function paintTurn(turn) {
     r.alert.append(el('div', { class: 'notice notice-error', role: 'alert' },
       el('span', { class: 'notice-sign', 'aria-hidden': 'true', text: '?' }),
       el('div', { class: 'notice-text' },
-        el('p', { class: 'notice-title', text: t('sharedMissing') }),
-        el('p', { class: 'notice-body', text: t('sharedMissingBody') }),
+        el('p', { class: 'notice-title', text: t(turn.missingKind === 'thread' ? 'sharedThreadMissing' : 'sharedMissing') }),
+        el('p', { class: 'notice-body', text: t(turn.missingKind === 'thread' ? 'sharedThreadMissingBody' : 'sharedMissingBody') }),
       ),
       route.q ? el('button', { type: 'button', class: 'btn btn-line', onclick: () => go({ ...route, view: 'ask', a: '', th: '' }) }, icon('retry'), el('span', { text: t('askAgain') })) : null,
     ));
@@ -1212,6 +1241,12 @@ function paintTurn(turn) {
     clearRoute(r);
     r.body.replaceChildren();
     r.alert.append(notice(null));
+    return;
+  }
+  if (turn.phase === 'gone') {
+    clearRoute(r);
+    r.body.replaceChildren();
+    r.alert.append(el('p', { class: 'turn-gone', text: t('turnGone') }));
     return;
   }
 
@@ -1500,18 +1535,19 @@ function paintActions(turn) {
 }
 
 /**
- * Sharing has an explicit scope. "이 답변만" (?a=) is the default and the only
- * option for a first turn; "대화 전체" (?t=) is offered for a later turn on a
- * server with threads, and says how many earlier turns go with it.
+ * Sharing has an explicit scope. "이 답변만" (?a=<answer id>) is the default and
+ * the only option for a first turn. "대화 전체" is offered for a later turn on a
+ * server with threads: POST /api/threads mints a share id, and the link is
+ * ?t=<share id>. A plain answer id never opens the earlier turns.
  */
 function shareControls(turn, r) {
   const before = snapshot && snapshot.kind === 'thread' ? snapshot.turns.indexOf(turn) : 0;
-  const copy = async (scope) => {
-    const ok = await copyText(permalink(turn, scope));
-    toast(ok ? (scope === 'thread' ? t('copiedThread') : t('copiedLink')) : t('copyFailed'));
+  const copyAnswer = async () => {
+    const ok = await copyText(permalink(turn));
+    toast(ok ? t('copiedLink') : t('copyFailed'));
   };
   if (before <= 0 || THREADS !== true) {
-    return [el('button', { type: 'button', class: 'btn btn-quiet btn-sm', onclick: () => copy('answer') }, icon('link'), el('span', { text: t('copyLink') }))];
+    return [el('button', { type: 'button', class: 'btn btn-quiet btn-sm', onclick: copyAnswer }, icon('link'), el('span', { text: t('copyLink') }))];
   }
   const pid = `share-${turn.id}`;
   const panel = el('div', { class: 'share-panel', id: pid, hidden: true });
@@ -1531,28 +1567,53 @@ function shareControls(turn, r) {
       el('input', { type: 'radio', name: pid, id, value, checked: value === 'answer' ? true : null, 'aria-describedby': hid }),
       el('label', { for: id }, el('span', { class: 'share-label', text: label }), hint ? el('span', { class: 'share-hint', id: hid, text: hint }) : null));
   };
+  const error = el('p', { class: 'share-error', role: 'alert' });
+  const close = () => {
+    panel.hidden = true;
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.focus();
+  };
+  const copyBtn = el('button', { type: 'button', class: 'pill', onclick: async () => {
+    if (copyBtn.getAttribute('aria-disabled') === 'true') return;
+    error.textContent = '';
+    const v = panel.querySelector('input:checked');
+    if (!v || v.value !== 'thread') { await copyAnswer(); close(); return; }
+    copyBtn.setAttribute('aria-disabled', 'true');
+    try {
+      const body = await backend.createThread(turn.answer_id);
+      const tid = body && typeof body.thread_id === 'string' && THREAD_RE.test(body.thread_id) ? body.thread_id : '';
+      if (!tid) throw new ApiError('http', 'bad thread id');
+      const ok = await copyText(shareUrl('t', tid));
+      toast(ok ? t('copiedThread') : t('copyFailed'));
+      close();
+    } catch (err) {
+      // The single-answer link still works; say so where the choice was made.
+      error.textContent = t('shareThreadFailed');
+      const ans = panel.querySelector('input[value="answer"]');
+      if (ans) ans.focus();
+    } finally {
+      copyBtn.removeAttribute('aria-disabled');
+    }
+  } }, icon('copy'), el('span', { text: t('shareCopy') }));
   panel.append(
     el('fieldset', { class: 'share-scope' },
       el('legend', { class: 'share-legend', text: t('shareScope') }),
       opt('answer', t('shareAnswer'), t('shareAnswerHint')),
       opt('thread', t('shareThread'), t('shareThreadHint', before))),
-    el('button', { type: 'button', class: 'pill', onclick: () => {
-      const v = panel.querySelector('input:checked');
-      copy(v && v.value === 'thread' ? 'thread' : 'answer');
-      panel.hidden = true;
-      toggle.setAttribute('aria-expanded', 'false');
-      toggle.focus();
-    } }, icon('copy'), el('span', { text: t('shareCopy') })),
+    error,
+    copyBtn,
   );
-  r.actionsExtra = panel;
   return [toggle, panel];
 }
 
-/** ?a= shares this answer only; ?t= the conversation up to it (v3 threads). */
-function permalink(turn, scope = 'answer') {
+/** A link to one stored answer (?a=). */
+function permalink(turn) {
+  return shareUrl('a', turn.answer_id);
+}
+function shareUrl(key, id) {
   const p = new URLSearchParams();
   if (MOCK_PARAM) p.set('mock', MOCK_PARAM);
-  p.set(scope === 'thread' ? 't' : 'a', turn.answer_id);
+  p.set(key, id);
   return `${location.origin}${location.pathname}?${p}`;
 }
 

@@ -93,7 +93,7 @@ pytest -q tests
 - 클라이언트가 연결을 끊으면 답변 생성 작업을 취소합니다. LLM 응답 스트림을 닫고 자리를 바로 돌려줍니다. 기다리거나 생성하는 동안에는 `SSE_PING_INTERVAL`초(기본 10)마다 `: ping` 주석을 보냅니다.
 - 검색은 작업 스레드에서 최대 `SEARCH_CONCURRENCY`개만 동시에 돌고, 나머지는 `SEARCH_MAX_QUEUE`개까지 기다립니다. 넘치거나 `SEARCH_QUEUE_TIMEOUT`초를 넘기면 `503 busy`입니다.
 - `GET /api/ready`는 색인·저장소·LLM 상태를 알려 줍니다(내부 주소·모델 이름 없음). 색인·저장소 점검은 2초에 한 번만 하고 그 사이에는 마지막 결과를 씁니다. `llm`은 `ok`/`down`(차단기 열림)만 보여 주고 대기열 상태는 드러내지 않습니다. 컨테이너 healthcheck가 이 주소를 씁니다. LLM이 내려가도 검색은 되므로 `ok`는 `true`일 수 있습니다.
-- 공유 답변 DB(`answers.sqlite`)는 WAL, `busy_timeout` 5초로 엽니다. 시작할 때 스키마를 자동으로 올립니다(v3: `parent_id`, `turn` 열, v4: 검증 결과 `quality` 열 추가. 기존 행 유지, 여러 번 돌려도 같음). 만료된 답변은 `STORE_PURGE_INTERVAL`초마다 지웁니다.
+- 공유 답변 DB(`answers.sqlite`)는 WAL, `busy_timeout` 5초로 엽니다. 시작할 때 스키마를 자동으로 올립니다(v3: `parent_id`, `turn` 열, v4: 검증 결과 `quality` 열, v5: 대화 공유 ID 표 `thread_shares` 추가. 기존 행 유지, 여러 번 돌려도 같음). 답변 ID로는 그 답변만 볼 수 있고, 대화 전체는 `POST /api/threads`로 발급한 공유 ID로만 엽니다. 만료된 답변은 `STORE_PURGE_INTERVAL`초마다 지웁니다.
 - 색인 DB 연결은 작은 풀에서 쿼리마다 빌려 쓰고 돌려줍니다(쉬는 연결은 최대 16개). 작업 스레드가 생겼다 사라져도 연결이 쌓이지 않습니다. 문법 오류가 아닌 DB 오류는 로그에 남기고(1분에 한 번), 그 검색은 `degraded`로 보고 캐시하지 않습니다.
 - 종료할 때(lifespan) 정리 작업을 멈추고 LLM 클라이언트, 저장소, 색인 연결을 닫습니다. 열린 답변 스트림은 uvicorn이 최대 15초 기다립니다.
 - POST 본문은 `MAX_BODY_BYTES`(기본 16 KB) 이하여야 하고 `Content-Length`가 있어야 합니다(없으면 411, 넘으면 413).
