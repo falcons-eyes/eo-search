@@ -151,7 +151,39 @@ export function create(base) {
       if (!res.body) throw new ApiError('stream', 'no body');
       await consumeAsk(res.body, handlers);
     },
+
+    // v4 "CEO와 대화" (persona chat). See docs/API.md v4.
+    /** GET /api/personas → {total, offset, next_offset, has_more, personas: [Card]}. */
+    personas: ({ q = '', kind = '', channel = '', sort = '', limit = 24, offset = 0 }, signal) =>
+      getJSON(base, '/api/personas', {
+        q, kind: kind && kind !== 'all' ? kind : '', channel: channel && channel !== 'all' ? channel : '',
+        sort: sort && sort !== 'featured' ? sort : '', limit, offset: offset || '',
+      }, signal),
+    /** GET /api/personas/{id} → Card + profile (bio, beliefs, stories, quotes, starters, videos, disclaimer). */
+    persona: (id, signal) => getJSON(base, `/api/personas/${encodeURIComponent(id)}`, null, signal),
+    /**
+     * POST /api/personas/{id}/ask: the same body and SSE protocol as /api/ask
+     * (no channel / date filters); `meta` also carries persona_id.
+     */
+    async personaAsk(id, { q, k = 8, history = null }, handlers, signal) {
+      const payload = { q, k, lang: currentLang(), owner_key: ownerKey() };
+      if (Array.isArray(history) && history.length) payload.history = history;
+      const res = await doFetch(joinUrl(base, `/api/personas/${encodeURIComponent(id)}/ask`), {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) throw await errorFromResponse(res);
+      if (!res.body) throw new ApiError('stream', 'no body');
+      await consumeAsk(res.body, handlers);
+    },
   };
+}
+
+/** The UI language, sent as a hint with persona questions (the server may ignore it). */
+function currentLang() {
+  return document.documentElement.lang === 'en' ? 'en' : 'ko';
 }
 
 /**

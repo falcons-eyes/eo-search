@@ -1,12 +1,22 @@
 // Recent conversations, kept on this device only (localStorage).
 // Stores just what is needed to reopen a thread: the question text of each
 // turn, its answer_id (null when the server did not save it) and a title.
+// A "CEO와 대화" chat also keeps who it was with ({id, name{ko,en}}), so the
+// list can show it apart and reopen it inside that persona.
 // Never answer text, never sources.
 
 const KEY = 'eo-search.convos';
 const MAX = 20;
 const MAX_TURNS = 10;
 const ID_RE = /^[A-Za-z0-9_-]{10,16}$/;
+const PID_RE = /^[a-z0-9-]{2,48}$/;
+const str = (v, n) => (typeof v === 'string' ? v.trim().slice(0, n) : '');
+
+function cleanPersona(p) {
+  if (!p || typeof p !== 'object' || !PID_RE.test(p.id)) return null;
+  const name = p.name && typeof p.name === 'object' ? { ko: str(p.name.ko, 60), en: str(p.name.en, 60) } : { ko: '', en: '' };
+  return { id: p.id, name }; // the name may still be unknown (profile not loaded when saved)
+}
 
 function read() {
   try {
@@ -33,6 +43,7 @@ function clean(c) {
     title: (typeof c.title === 'string' && c.title.trim() ? c.title : String(turns[0].q)).slice(0, 120),
     turns,
     at: Number(c.at) || 0,
+    persona: cleanPersona(c.persona),
   };
 }
 

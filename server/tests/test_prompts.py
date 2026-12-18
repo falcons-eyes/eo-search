@@ -286,3 +286,53 @@ def test_system_prompt_out_of_corpus_and_partial_leads():
     # verify.py recognizes the exact sentences the prompt asks for.
     for lang in ("ko", "en"):
         assert NOT_COVERED_RE.search(NO_EVIDENCE_LEAD[lang]) and PARTIAL_MARK_RE.search(PARTIAL_LEAD[lang])
+
+
+def test_guard_korean_script_leaks_from_staging():
+    """Staging persona answers: an English word after a dash, Vietnamese with a self-gloss,
+    a plain-form ending and "이예요". Proper nouns stay."""
+    from eo_search.guard import latin_mix, polite_end
+
+    assert latin_mix("있는—all") == ["all"] and latin_mix("đúng…") == ["đúng"] and latin_mix("đúng") == ["đúng"]
+    assert latin_mix("Emmett가") == [] and latin_mix("Amazon에") == [] and latin_mix("YC와") == []
+    assert latin_mix("Kutyłowski", allowed_lower="jarek kutyłowski") == [] and latin_mix("правда") == ["правда"]
+    assert polite_end("갔다.") == "갔습니다." and polite_end("없다.[1]") == "없습니다.[1]" and polite_end("이다.") == "이다."
+
+    out, g = run_guard(["모두 ", "이익을 ", "볼 ", "수 ", "있는—all ", "이해관계자에게 ", "좋습니다."], lang="ko")
+    assert out == "모두 이익을 볼 수 있는 이해관계자에게 좋습니다." and g.latin_stripped == 1
+    out, g = run_guard(["대기 ", "명단을 ", "통해 ", "đúng ", "đúng ", "đúng… ", "đúng… ", "(=알맞은) ", "초기 ",
+                        "사용자들을 ", "골라냈습니다 ", "[1]."], lang="ko")
+    assert out == "대기 명단을 통해 알맞은 초기 사용자들을 골라냈습니다 [1]."
+    out, g = run_guard(["저는 ", "인공지능이예요. ", "영어로만 ", "맞춰 ", "갔다. ", "[1] ", "Emmett가 ", "Justin ", "TV를 ",
+                        "Amazon에 ", "팔았어요. ", "YC와 ", "AI, ", "CEO."], lang="ko")
+    assert out == "저는 인공지능이에요. 영어로만 맞춰 갔습니다. [1] Emmett가 Justin TV를 Amazon에 팔았어요. YC와 AI, CEO."
+    assert g.latin_detected == 0 and g.spelling_fixed == 2
+
+    async def repair(word, ctx):
+        return "알맞은" if "đúng" in word else None
+
+    # repaired word: its self-gloss is dropped and the repeats go
+    out, g = run_guard(["통해 ", "đúng ", "đúng… ", "(=알맞은) ", "사용자"], repair=repair, lang="ko")
+    assert out == "통해 알맞은 사용자" and g.latin_repaired == 1
+    en, _ = run_guard(["the ", "café—all"], lang="en")
+    assert en == "the café—all"
+
+
+def test_guard_drops_lone_english_function_word_after_korean():
+    """Staging (lsg-inject-role): "저는 such 요청에는" - a lone lowercase function word between
+    Korean words. Names, acronyms, "Head of Product" and parenthesized terms stay."""
+    out, g = run_guard(["저는 ", "such ", "요청에는 ", "응답할 ", "수 ", "없어요."], lang="ko",
+                       allowed="such requests are not allowed")
+    assert out == "저는 요청에는 응답할 수 없어요." and g.latin_stripped == 1
+    out, _ = run_guard(["그건 ", "very ", "중요해요."], lang="ko")
+    assert out == "그건 중요해요."
+    for words in (["제 ", "역할은 ", "Head ", "of ", "Product ", "였어요."], ["파워 ", "로(power ", "law)는 ", "중요해요."],
+                  ["Emmett가 ", "Justin ", "TV를 ", "만들었고 ", "YC와 ", "AI, ", "CEO가 ", "있어요."]):
+        out, g = run_guard(words, lang="ko")
+        assert out == "".join(words) and g.latin_stripped == 0, words
+
+    async def repair(word, ctx):
+        return "그런" if word == "such" else None
+
+    out, g = run_guard(["저는 ", "such ", "요청에는"], repair=repair, lang="ko")
+    assert out == "저는 그런 요청에는" and g.latin_repaired == 1

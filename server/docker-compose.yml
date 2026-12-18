@@ -21,11 +21,16 @@ services:
       TRANSFORMERS_OFFLINE: "1"
       EMBED_THREADS: "4"
       STATE_DIR: /state
+      PERSONA_DIR: /personas
     volumes:
       - ${EO_INDEX_DIR:-./index}:/index:ro
       - ${EO_MODELS_DIR:-./models}:/models:ro
       # Writable: shared answers (answers.sqlite). Never the index folder.
       - ${EO_STATE_DIR:-./state}:/state
+      # Persona data ("CEO와 대화"), built by personas-build. Read-only here; a missing or
+      # empty folder turns the feature off. Restart the API after a rebuild. The build's
+      # window notes live in EO_PERSONA_WORK_DIR, which the API never mounts.
+      - ${EO_PERSONA_DIR:-./personas}:/personas:ro
     ports:
       # Loopback only. Public exposure is handled separately.
       - "127.0.0.1:${EO_HOST_PORT:-8790}:8000"
@@ -63,6 +68,30 @@ services:
       - ${EO_INDEX_DIR:-./index}:/index
       - ${EO_MODELS_DIR:-./models}:/models
     mem_limit: 6g
+    restart: "no"
+
+  # One-off persona profile build (LLM calls; the same LLM serves production, so keep
+  # --concurrency at 2, never above 3):
+  #   docker compose --profile personas run --rm personas-build [--only id,id] [--limit N] [--force]
+  personas-build:
+    <<: *common
+    profiles: ["personas"]
+    entrypoint: ["python", "personas_build.py"]
+    command: []
+    environment:
+      PERSONA_DIR: /personas
+      PERSONA_WORK_DIR: /personas-work
+    volumes:
+      - ${EO_INDEX_DIR:-./index}:/index:ro
+      - ${EO_PERSONA_DIR:-./personas}:/personas
+      # Window notes (transcript-derived, resumable cache): build container only.
+      - ${EO_PERSONA_WORK_DIR:-./personas-work}:/personas-work
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: 1g
+    pids_limit: 256
+    init: true
     restart: "no"
 
   # Cloudflare Tunnel connector. Its ingress (configured remotely) points at

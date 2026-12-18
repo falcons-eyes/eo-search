@@ -11,6 +11,10 @@ import { createComposer } from './composer.js';
 import { pager } from './pager.js';
 import * as convos from './convos.js';
 import { loadCatalog, exploreSection, pick, promptOf } from './explore.js';
+import {
+  PID_RE, KINDS, sanitizeCard, sanitizeDetail, nameOf, companyRole, eraText, avatar, aiTag, disclaimerLine,
+  disclaimerText, personaCard, ghostPersonaCards, profileContent, profileQueue, pk, initials, channelBadges,
+} from './personas.js';
 
 // ---------------------------------------------------------------------------
 // Config: web/config.js (generated at deploy) sets window.EO_CONFIG.apiBase.
@@ -42,7 +46,7 @@ function normalizeBase(raw) {
 const backend = MOCK ? (await import('./mock.js')).createMock({ version: MOCK_VERSION }) : createApi(API_BASE);
 
 /** What the server can do. Everything v2 starts off and is switched on by /api/meta. */
-const F = { v2: false, filters: false, browse: false, suggest: false, moments: false, group: false, share: false, history: false };
+const F = { v2: false, filters: false, browse: false, suggest: false, moments: false, group: false, share: false, history: false, personas: false };
 let META = null;
 let HEALTH = null;
 let CATALOG = null;
@@ -61,6 +65,7 @@ const selTo = $('#to');
 const selSort = $('#sort');
 const peek = $('#peek');
 const keysDialog = $('#keys');
+const navCeo = $('#nav-ceo');
 const finePointer = window.matchMedia('(pointer: fine)');
 
 // ---------------------------------------------------------------------------
@@ -72,12 +77,15 @@ const THREAD_RE = /^[A-Za-z0-9_-]{8,64}$/; // minted share ids (POST /api/thread
 const VID_RE = /^[A-Za-z0-9_-]{6,32}$/;
 const YEAR_RE = /^\d{4}$/;
 const MAX_PAGE = 20; // search: the server caps offsets
+const CEO_MAX_PAGE = 100; // people: checked against `total` after load
+const CSORTS = ['featured', 'videos', 'name', 'recent'];
 const LIB_MAX_PAGE = 1000; // library: no offset cap; checked against `total` after load
 
 function readRoute(search = location.search) {
   const p = new URLSearchParams(search);
   const r = {
     view: 'home', q: (p.get('q') || '').trim().slice(0, 500), a: '', th: '', v: '', t: 0, vq: '', lq: '',
+    ceo: '', cq: '', kind: 'all', cch: 'all', csort: 'featured',
     mode: p.get('mode') === 'search' ? 'search' : 'ask',
     ch: ['ko', 'en'].includes(p.get('ch')) ? p.get('ch') : 'all',
     from: YEAR_RE.test(p.get('from') || '') ? p.get('from') : '',
@@ -93,6 +101,22 @@ function readRoute(search = location.search) {
     r.v = v;
     r.t = Math.max(0, Number.parseInt(th || '0', 10) || 0);
     r.vq = (p.get('vq') || '').trim().slice(0, 500);
+  } else if (p.has('ceo')) {
+    // "CEO와 대화": ?ceo= is the gallery, ?ceo=<id> one person's chat (&a= a saved answer, &q= ask now).
+    const id = (p.get('ceo') || '').trim();
+    if (PID_RE.test(id)) {
+      r.view = 'persona';
+      r.ceo = id;
+      if (ID_RE.test(a)) r.a = a;
+    } else {
+      r.view = 'ceos';
+      r.q = '';
+      r.cq = (p.get('cq') || '').trim().slice(0, 100);
+      r.kind = KINDS.includes(p.get('kind')) ? p.get('kind') : 'all';
+      r.cch = ['ko', 'en'].includes(p.get('cch')) ? p.get('cch') : 'all';
+      r.csort = CSORTS.includes(p.get('csort')) ? p.get('csort') : 'featured';
+      r.p = Math.min(CEO_MAX_PAGE, r.p);
+    }
   } else if (p.get('lib') === '1') {
     r.view = 'library';
     r.p = Math.min(LIB_MAX_PAGE, r.p);
@@ -107,7 +131,7 @@ function readRoute(search = location.search) {
   } else if (r.q) {
     r.view = r.mode === 'search' ? 'search' : 'ask';
   }
-  if (r.view !== 'library') r.p = Math.min(MAX_PAGE, r.p);
+  if (r.view !== 'library' && r.view !== 'ceos') r.p = Math.min(MAX_PAGE, r.p);
   return r;
 }
 
@@ -128,6 +152,17 @@ function buildUrl(r) {
     if (r.sort === 'oldest') p.set('sort', 'oldest');
     if (r.lq) p.set('lq', r.lq);
     if (r.p > 1) p.set('p', String(r.p));
+  } else if (r.view === 'ceos') {
+    p.set('ceo', '');
+    if (r.cq) p.set('cq', r.cq);
+    if (r.kind && r.kind !== 'all') p.set('kind', r.kind);
+    if (r.cch && r.cch !== 'all') p.set('cch', r.cch);
+    if (r.csort && r.csort !== 'featured') p.set('csort', r.csort);
+    if (r.p > 1) p.set('p', String(r.p));
+  } else if (r.view === 'persona') {
+    p.set('ceo', r.ceo);
+    if (r.a) p.set('a', r.a);
+    else if (r.q) p.set('q', r.q);
   } else if (r.view === 'answer' && r.th) {
     p.set('t', r.th);
   } else if (r.view !== 'home') {
@@ -204,7 +239,7 @@ function newController() {
   return c;
 }
 
-const isChatView = (v = route.view) => v === 'ask' || v === 'answer';
+const isChatView = (v = route.view) => v === 'ask' || v === 'answer' || v === 'persona';
 
 function show(r, { focus = 'none' } = {}) {
   // A search page past the cap was clamped: let the URL say the page we show.
@@ -214,6 +249,8 @@ function show(r, { focus = 'none' } = {}) {
   }
   const prevView = route.view;
   const sameLibrary = prevView === 'library' && r.view === 'library' && lib && content.contains(lib.wrap);
+  const sameCeos = prevView === 'ceos' && r.view === 'ceos' && gal && content.contains(gal.wrap);
+  if (profileDlg && profileDlg.open) profileDlg.close();
   abortAll();
   // The aborted ask belongs to the view we are leaving: forget it, so it can
   // neither mark a turn of the next view "stopped" nor announce into it.
@@ -226,6 +263,7 @@ function show(r, { focus = 'none' } = {}) {
   syncControls(r);
   document.body.dataset.view = r.view;
   document.body.classList.toggle('is-chat', isChatView(r.view));
+  paintNav();
   const cached = cache.get(currentKey);
   snapshot = null;
   player.clearQueues();
@@ -246,20 +284,24 @@ function show(r, { focus = 'none' } = {}) {
         }
       }
       renderThread();
+    } else if (r.view === 'persona') {
+      openPersona(r, { focus });
     } else if (r.view === 'answer') {
       loadRecorded(r);
     } else {
       startThread(r, { focus });
     }
   } else if (r.view === 'search') {
-    if (cached && cached.kind === 'search') {
+    if (settled(cached, 'search')) {
       snapshot = cached;
       renderSearch();
     } else {
       runSearch(r);
     }
   } else if (r.view === 'library') {
-    viewLibrary(r, cached && cached.kind === 'library' ? cached : null, { keepShell: sameLibrary });
+    viewLibrary(r, settled(cached, 'library') ? cached : null, { keepShell: sameLibrary });
+  } else if (r.view === 'ceos') {
+    viewCeos(r, settled(cached, 'ceos') ? cached : null, { keepShell: sameCeos });
   } else if (r.view === 'video') {
     viewVideo(r, cached && cached.kind === 'video' ? cached : null);
   }
@@ -277,12 +319,20 @@ function show(r, { focus = 'none' } = {}) {
   }
 }
 
+/**
+ * A list snapshot from the back/forward cache is reused only once its load had
+ * finished: one left while loading (its request was aborted) loads again.
+ */
+function settled(c, kind) {
+  return !!(c && c.kind === kind && c.phase !== 'loading' && c.phase !== 'error');
+}
+
 function syncControls(r) {
   if (r.view === 'search') input.value = r.q;
   else if (r.view !== 'video') input.value = '';
-  const mode = r.view === 'search' ? 'search' : r.view === 'home' || r.view === 'library' || r.view === 'video' ? currentMode() : 'ask';
+  const mode = r.view === 'search' ? 'search' : ['home', 'library', 'video', 'ceos'].includes(r.view) ? currentMode() : 'ask';
   form.querySelector(`input[name="mode"][value="${mode}"]`).checked = true;
-  if (r.view !== 'library' && r.view !== 'video') {
+  if (!['library', 'video', 'ceos', 'persona'].includes(r.view)) {
     form.querySelector(`input[name="channel"][value="${r.ch}"]`).checked = true;
     selFrom.value = r.from;
     selTo.value = r.to;
@@ -368,10 +418,17 @@ let recentOpen = false;
 function viewHome() {
   if (homeCtrl) { homeCtrl.abort(); homeCtrl = null; }
   const wrap = el('div', { class: 'home' });
+  let ex = null;
   if (CATALOG) {
     if (!CATALOG.categories.some((c) => c.id === exploreState.cat)) exploreState.cat = CATALOG.categories[0] ? CATALOG.categories[0].id : '';
-    const ex = exploreSection(usableCatalog(), exploreState, startUseCase);
+    ex = exploreSection(usableCatalog(), exploreState, startUseCase);
     if (ex) wrap.append(ex);
+  }
+  // "창업가와 대화해 보기": the first row of 둘러보기 (or a section of its own without the catalog).
+  if (F.personas) {
+    const row = personaRow(ex ? 'h3' : 'h2');
+    if (ex) ex.insertBefore(row, ex.children[1] || null);
+    else wrap.prepend(row);
   }
   const rec = recentSection({ where: 'home' });
   if (rec) wrap.append(rec);
@@ -509,11 +566,49 @@ function latestSection() {
 }
 
 // ---------------------------------------------------------------------------
+// HOME: "창업가와 대화해 보기" (six featured people)
+// ---------------------------------------------------------------------------
+const homeP = { items: [], total: 0, loaded: false };
+const personaHref = (id) => buildUrl({ view: 'persona', ceo: id });
+const ceosHref = (f = {}) => buildUrl({ view: 'ceos', cq: f.cq || '', kind: f.kind || 'all', cch: f.cch || 'all', csort: f.csort || 'featured', p: f.p || 1 });
+
+function personaRow(level) {
+  const hid = 'pr-h';
+  const row = el(level === 'h2' ? 'section' : 'div', { class: `prow${level === 'h2' ? '' : ' is-in-explore'}`, 'aria-labelledby': hid });
+  const more = el('a', { class: 'more-link', href: ceosHref(), 'data-nav': true }, el('span', { text: t('homeCeoAllBare') }), icon('chev'));
+  row.append(
+    el('div', { class: level === 'h2' ? 'section-head' : 'prow-head' },
+      el(level, { id: hid, class: level === 'h2' ? 'section-title' : 'prow-h', text: t('homeCeoTitle') }), more),
+    el('p', { class: 'prow-note', text: t('ceoNoteAll') }),
+  );
+  const grid = el('ul', { class: 'pgrid is-row', role: 'list' });
+  row.append(grid);
+  const paint = () => {
+    grid.replaceChildren(...homeP.items.map((p) => personaCard(p, personaHref(p.id), { headingLevel: level === 'h2' ? 'h3' : 'h4' })));
+    more.firstChild.textContent = homeP.total > homeP.items.length ? t('homeCeoAll', formatNumber(homeP.total)) : t('homeCeoAllBare');
+    row.hidden = !homeP.items.length;
+  };
+  if (homeP.loaded) { paint(); return row; }
+  grid.replaceChildren(...ghostPersonaCards(6));
+  // One request however often home repaints meanwhile; a failure hides the row quietly.
+  if (!homeP.req) {
+    homeP.req = backend.personas({ sort: 'featured', limit: 6, offset: 0 }).then((body) => {
+      homeP.items = (Array.isArray(body && body.personas) ? body.personas : []).map(sanitizeCard).filter(Boolean).slice(0, 6);
+      homeP.total = Math.max(homeP.items.length, Math.floor(Number(body && body.total) || 0));
+      homeP.loaded = true;
+    }).finally(() => { homeP.req = null; });
+  }
+  homeP.req.then(() => { if (document.contains(row)) paint(); }, () => { row.hidden = true; });
+  return row;
+}
+
+// ---------------------------------------------------------------------------
 // RECENT CHATS (this device only)
 // ---------------------------------------------------------------------------
 function convoHref(c) {
   const last = convos.lastAnswer(c);
   if (!last) return '';
+  if (c.persona) return buildUrl({ view: 'persona', ceo: c.persona.id, a: last });
   const first = c.turns.length === 1;
   return first ? buildUrl({ view: 'ask', q: c.turns[0].q, ch: 'all', a: last }) : buildUrl({ view: 'answer', a: last });
 }
@@ -544,10 +639,13 @@ function recentSection({ where }) {
   };
   const paintClear = () => clearRow.replaceChildren(el('button', { type: 'button', class: 'btn btn-quiet', onclick: askClear }, el('span', { text: t('recentClear') })));
   paintClear();
+  // A chat with a persona shows who it was with (initials, name and the AI tag).
   const list = el('ul', { class: 'recent-list', role: 'list' }, ...all.slice(0, limit).map((c) => el('li', {},
-    el('a', { class: 'recent-link', href: convoHref(c), 'data-nav': true, 'aria-current': c.id === cur ? 'page' : null },
-      icon('clock'),
-      el('span', { class: 'recent-title', text: c.title }),
+    el('a', { class: `recent-link${c.persona ? ' is-persona' : ''}`, href: convoHref(c), 'data-nav': true, 'aria-current': c.id === cur ? 'page' : null },
+      c.persona ? avatar({ name: c.persona.name }, 'xs') : icon('clock'),
+      el('span', { class: 'recent-main' },
+        c.persona ? el('span', { class: 'recent-who' }, el('span', { class: 'recent-name', text: pk(c.persona.name) || t('personaGoneTitle') }), el('span', { class: 'sr-only', text: ' · ' }), aiTag(), el('span', { class: 'sr-only', text: ': ' })) : null,
+        el('span', { class: 'recent-title', text: c.title })),
       el('span', { class: 'sr-only', text: ' · ' }),
       el('span', { class: 'recent-meta tnum', text: [t('recentTurns', c.turns.length), c.at ? formatDate(new Date(c.at).toISOString()) : ''].filter(Boolean).join(' · ') }),
     ),
@@ -570,7 +668,11 @@ function recentSection({ where }) {
 function persistConvo() {
   if (!snapshot || snapshot.kind !== 'thread' || !snapshot.convoId) return;
   const turns = snapshot.turns.filter((x) => x.q).map((x) => ({ q: x.q, a: x.answer_id || null }));
-  convos.save({ id: snapshot.convoId, title: turns[0] ? turns[0].q : '', turns });
+  // The persona comes from the chat itself (route / answers), so a chat saved
+  // while the profile is still loading (or failed to load) still belongs to it.
+  const card = snapshot.persona || snapshot.turns.map((x) => x.personaCard).find(Boolean) || null;
+  const who = snapshot.personaId ? { id: snapshot.personaId, name: card ? card.name : { ko: '', en: '' } } : null;
+  convos.save({ id: snapshot.convoId, title: turns[0] ? turns[0].q : '', turns, persona: who });
   // Keep the bar in step (the first saved answer adds the "최근 대화" button),
   // without stealing focus from wherever it is.
   if (chat && !chat.bar.contains(document.activeElement)) paintChatBar();
@@ -585,6 +687,9 @@ const refs = new Map(); // turn.id -> DOM refs
 const STAGES = ['rewriting', 'searching', 'generating'];
 // v3 `event: quality`. 'ok' and unknown values show nothing; flags are not shown.
 const QUALITIES = new Set(['partial', 'unverified', 'no_evidence']);
+// The server's blocking persona flags (persona_prompts.PERSONA_BLOCKING).
+const PERSONA_BLOCKING = new Set(['ai_leak', 'no_disclosure', 'persona_promise', 'identity_contradiction']);
+const personaBlocked = (turn) => !!(snapshot && snapshot.personaId && Array.isArray(turn.flags) && turn.flags.some((x) => PERSONA_BLOCKING.has(x)));
 const stageText = (s) => t(s === 'rewriting' ? 'stageRewriting' : s === 'generating' ? 'stageGenerating' : 'stageSearching');
 
 const composer = createComposer({ id: 'cmp', onSend: (q) => sendFromComposer(q), onStop: () => stopAsk() });
@@ -603,13 +708,69 @@ function newTurn(q, f) {
 
 function startThread(r, { focus } = {}) {
   snapshot = { kind: 'thread', turns: [], convoId: convos.newId(), truncated: false, parentLink: '' };
-  const turn = newTurn(r.q, r);
+  if (r.view === 'persona') attachPersona(snapshot, r.ceo);
+  const turn = newTurn(r.q, r.view === 'persona' ? NO_FILTERS : r);
   snapshot.turns.push(turn);
   document.title = `${r.q} · ${t('brand')}`;
   renderThread();
   pinned = true;
   askTurn(turn);
   if (focus !== 'content') focusAfterSend(turn);
+}
+
+// ---------------------------------------------------------------------------
+// CEO와 대화: a thread snapshot with a persona (personaId, persona, personaState).
+// The persona's profile loads beside the conversation; questions go to
+// POST /api/personas/{id}/ask and need only the id.
+// ---------------------------------------------------------------------------
+const NO_FILTERS = { ch: 'all', from: '', to: '' };
+const personaCache = new Map(); // id -> detail
+
+function openPersona(r) {
+  if (r.a) { loadRecorded(r); return; }
+  snapshot = { kind: 'thread', turns: [], convoId: convos.newId(), truncated: false, parentLink: '' };
+  attachPersona(snapshot, r.ceo);
+  document.title = personaTitle(snapshot);
+  renderThread();
+  // A link's question (?ceo=<id>&q=) only fills the composer: the visitor sends it.
+  if (r.q && chat) composer.fill(r.q);
+}
+
+const personaTitle = (s) => [s.persona ? nameOf(s.persona) : '', t('ceoTitle'), t('brand')].filter(Boolean).join(' · ');
+
+/**
+ * Give a thread its persona: from the cache, else a card we already have
+ * (a shared thread's record), then the full profile from the server.
+ */
+function attachPersona(s, id, card = null) {
+  s.personaId = id;
+  const known = personaCache.get(id);
+  s.persona = known || card || null;
+  s.personaState = known ? 'ready' : 'loading';
+  if (!known) loadPersona(s);
+}
+
+async function loadPersona(s) {
+  const id = s.personaId;
+  s.personaState = 'loading';
+  try {
+    const detail = sanitizeDetail(await backend.persona(id));
+    if (!detail || detail.id !== id) throw new ApiError('not_found');
+    personaCache.set(id, detail);
+    s.persona = detail;
+    s.personaState = 'ready';
+    // A chat saved before the name was known: save it again with the name.
+    if (s.convoId && convos.list().some((c) => c.id === s.convoId && c.persona && !pk(c.persona.name))) {
+      if (snapshot === s) persistConvo();
+    }
+  } catch (err) {
+    s.personaState = err instanceof ApiError && err.kind === 'not_found' ? 'missing' : 'error';
+    s.personaError = err instanceof ApiError ? err : new ApiError('network');
+  }
+  if (snapshot !== s || !chat) return;
+  if (s.personaState === 'missing') { renderThread(); return; }
+  paintPersona();
+  if (s.personaState === 'ready' && route.view === 'persona' && !s.turns.length) document.title = personaTitle(s);
 }
 
 /** Where focus goes after a question is sent from a control that goes away. */
@@ -635,6 +796,8 @@ function recordToTurn(body, fallback = {}) {
     quality: QUALITIES.has(body.quality) ? body.quality : '',
     phase: 'done',
     shared: true,
+    persona_id: typeof body.persona_id === 'string' && PID_RE.test(body.persona_id) ? body.persona_id : '',
+    personaCard: sanitizeCard(body.persona),
   });
   return turn.q ? turn : null;
 }
@@ -647,7 +810,21 @@ function recordToTurn(body, fallback = {}) {
  * stored answer id comes from /api/answers, and a turn whose answer is gone
  * keeps its question. /api/threads is never called with an answer id.
  */
+let handoff = null; // answers already fetched, handed to the view a redirect opens
+
 async function loadRecorded(r) {
+  const hand = handoff && handoff.a === r.a && !r.th ? handoff : null;
+  handoff = null;
+  if (hand) {
+    snapshot = { kind: 'thread', turns: [], convoId: hand.convoId, truncated: false, parentLink: '', local: hand.local, hand };
+    if (r.view === 'persona') attachPersona(snapshot, r.ceo);
+    const ph0 = newTurn(hand.turns[hand.turns.length - 1].q, NO_FILTERS);
+    ph0.shared = !hand.local;
+    snapshot.turns.push(ph0);
+    renderThread();
+    await fetchRecorded(snapshot, r);
+    return;
+  }
   const known = r.a ? convos.findByAnswer(r.a) : null;
   const at = known ? known.turns.findIndex((x) => x.a === r.a) : -1;
   // Keep writing to the same recent chat only when this is its newest saved turn.
@@ -656,7 +833,8 @@ async function loadRecorded(r) {
     kind: 'thread', turns: [], convoId: same ? known.id : convos.newId(), truncated: false, parentLink: '',
     local: known && at >= 0 ? known.turns.slice(0, at + 1) : null,
   };
-  const ph = newTurn(r.q || (snapshot.local ? snapshot.local[at].q : '') || '…', r);
+  if (r.view === 'persona') attachPersona(snapshot, r.ceo);
+  const ph = newTurn(r.q || (snapshot.local ? snapshot.local[at].q : '') || '…', r.view === 'persona' ? NO_FILTERS : r);
   ph.shared = !snapshot.local;
   snapshot.turns.push(ph);
   renderThread();
@@ -678,7 +856,10 @@ async function fetchRecorded(s, r) {
   try {
     let turns = [];
     let truncated = false;
-    if (r.th) {
+    if (s.hand) {
+      turns = s.hand.turns;
+      truncated = s.hand.truncated;
+    } else if (r.th) {
       const body = await backend.thread(r.th, signal);
       THREADS = true;
       const records = body && Array.isArray(body.turns) ? body.turns.slice(-10) : [];
@@ -711,12 +892,38 @@ async function fetchRecorded(s, r) {
     }
     if (snapshot !== s) return;
     if (!turns.length || turns[turns.length - 1].phase !== 'done') throw new ApiError('not_found');
+    // One mode per conversation: the last answer decides (a persona, or none).
+    // An answer given in a persona chat belongs to that persona's view, and a
+    // normal answer never shows as a persona's reply.
+    // In a persona's view the answer must be that persona's: a normal answer
+    // moves to the normal answer view, another persona's is refused. In the
+    // answer view, a single persona answer moves to its persona's view; a
+    // shared thread (?t=) takes its persona from its turns.
+    const pid = turns[turns.length - 1].persona_id || '';
+    const moveTo = route.view === 'persona'
+      ? (pid === s.personaId ? null : pid ? 'refuse' : 'answer')
+      : (pid && !r.th ? 'persona' : null);
+    if (moveTo) {
+      if (moveTo === 'refuse' || s.hand || r.th || !r.a) throw new ApiError('not_found');
+      handoff = { a: r.a, turns, truncated, convoId: s.convoId, local: s.local };
+      go(moveTo === 'persona' ? { view: 'persona', ceo: pid, a: r.a } : { view: 'answer', a: r.a }, { replace: true });
+      return;
+    }
+    // Every earlier turn must be of the same mode: a shared thread that mixes
+    // them is refused; in our own restored chat, such a turn keeps only its question.
+    if (turns.some((x) => x.phase === 'done' && (x.persona_id || '') !== pid)) {
+      if (r.th) throw new ApiError('not_found');
+      turns = turns.map((x) => (x.phase === 'done' && (x.persona_id || '') !== pid ? goneTurn(x.q) : x));
+    }
+    if (pid && !s.personaId) attachPersona(s, pid, turns[turns.length - 1].personaCard);
+    else if (pid && !s.persona) s.persona = turns.map((x) => x.personaCard).find(Boolean) || null;
     s.turns = turns;
     s.truncated = truncated;
     s.parentLink = '';
     const last = turns[turns.length - 1];
     document.title = `${last.q} · ${t('brand')}`;
     renderThread();
+    if (!chat) return; // an unknown persona without answers: its notice is up
     pinned = false;
     announce(t('srDone', last.sources.length));
   } catch (err) {
@@ -780,15 +987,16 @@ async function askTurn(turn, { auto = false } = {}) {
   if (!auto) turn.retries = 0;
   Object.assign(turn, {
     phase: 'loading', sources: [], answer: '', followups: [], answer_id: '', search_q: '', parent_id: '',
-    error: null, streamError: '', stopped: false, related: null, editing: false, quality: '',
+    error: null, streamError: '', stopped: false, related: null, editing: false, quality: '', flags: [],
     stages: history ? STAGES.slice() : STAGES.slice(1), stage: history ? 'rewriting' : 'searching',
   });
   player.defineQueue(`rel-${turn.id}`, []);
   paintTurn(turn);
   setBusyUi();
   announce(stageText(turn.stage));
+  const pid = inThread(turn) ? snapshot.personaId || '' : '';
   try {
-    await backend.ask({ q: turn.q, k: 8, channel: turn.f.ch, from: F.filters ? turn.f.from : '', to: F.filters ? turn.f.to : '', history }, {
+    const handlers = {
       onStatus(stage) {
         if (stale() || !STAGES.includes(stage)) return;
         if (!turn.stages.includes(stage)) turn.stages = STAGES.filter((s) => s === stage || turn.stages.includes(s));
@@ -820,6 +1028,7 @@ async function askTurn(turn, { auto = false } = {}) {
       onQuality(qv) {
         if (stale()) return;
         turn.quality = QUALITIES.has(qv.quality) ? qv.quality : '';
+        turn.flags = (Array.isArray(qv.flags) ? qv.flags : []).filter((x) => typeof x === 'string').map((x) => x.slice(0, 40)).slice(0, 24);
       },
       onFollowups(qs) {
         if (stale()) return;
@@ -831,7 +1040,9 @@ async function askTurn(turn, { auto = false } = {}) {
         turn.answer_id = d && typeof d.answer_id === 'string' && ID_RE.test(d.answer_id) ? d.answer_id : '';
         turn.parent_id = d && typeof d.parent_id === 'string' && ID_RE.test(d.parent_id) ? d.parent_id : '';
       },
-    }, signal);
+    };
+    if (pid) await backend.personaAsk(pid, { q: turn.q, k: 8, history }, handlers, signal);
+    else await backend.ask({ q: turn.q, k: 8, channel: turn.f.ch, from: F.filters ? turn.f.from : '', to: F.filters ? turn.f.to : '', history }, handlers, signal);
     if (signal.aborted && !turn.stopped) return;
     release();
     finishTurn(turn);
@@ -884,6 +1095,7 @@ function finishTurn(turn) {
   paintTurn(turn);
   if (turn.stopped) announce(t('stopped'));
   else if (turn.streamError) { /* its inline notice is role=alert */ }
+  else if (personaBlocked(turn)) announce(`${t('srDone', turn.sources.length)} ${t('personaFlagTitle')}`);
   else if (turn.quality === 'no_evidence') announce(t('noEvidenceTitle'));
   else if (turn.quality === 'unverified' || turn.quality === 'partial') announce(`${t('srDone', turn.sources.length)} ${t(turn.quality === 'unverified' ? 'qualityUnverified' : 'qualityPartial')}`);
   else announce(t('srDone', turn.sources.length));
@@ -893,7 +1105,8 @@ function finishTurn(turn) {
   const turns = snapshot && snapshot.kind === 'thread' ? snapshot.turns : [];
   const last = turns[turns.length - 1] === turn;
   if (last && turn.answer_id && F.share && !turn.stopped && !turn.streamError && isChatView()) {
-    if (turns.length === 1) retitleUrl({ view: 'ask', q: turn.q, ch: turn.f.ch, from: turn.f.from, to: turn.f.to, a: turn.answer_id });
+    if (snapshot.personaId) retitleUrl({ view: 'persona', ceo: snapshot.personaId, a: turn.answer_id });
+    else if (turns.length === 1) retitleUrl({ view: 'ask', q: turn.q, ch: turn.f.ch, from: turn.f.from, to: turn.f.to, a: turn.answer_id });
     else retitleUrl({ view: 'answer', a: turn.answer_id }); // own chat: ?a=, restored from local data
   }
 }
@@ -1017,22 +1230,36 @@ const dockObserver = new ResizeObserver((entries) => {
 function renderThread() {
   refs.clear();
   const hadFocus = document.activeElement === composer.textarea;
+  const persona = !!snapshot.personaId;
+  const closed = persona && snapshot.personaState === 'missing';
+  if (closed && !snapshot.turns.some((x) => x.phase === 'done' || x.phase === 'loading')) { renderPersonaMissing(); return; }
   const log = el('div', { class: 'convo-log', role: 'log', 'aria-live': 'off', 'aria-label': t('convoLabel') });
-  snapshot.turns.forEach((turn) => log.append(turnShell(turn)));
   const bar = el('div', { class: 'convo-bar' });
   const panel = el('div', { class: 'convo-panel', id: 'recent-panel', hidden: true });
   const jump = el('button', { type: 'button', class: 'jump', hidden: true, onclick: jumpToLatest }, icon('down'), el('span', { text: t('jumpLatest') }));
-  const wrap = el('section', { class: 'convo', 'aria-label': t('convoLabel') }, bar, panel);
+  const wrap = el('section', { class: `convo${persona ? ' is-persona' : ''}`, 'aria-label': t('convoLabel') });
+  // A persona chat opens with who you are talking to: the header carries the
+  // chat tools and the disclaimer, which stays on screen next to the composer too.
+  const head = persona ? el('header', { class: 'ph' }) : null;
+  const empty = persona ? el('div', { class: 'p-empty' }) : null;
+  const note = persona ? el('div', { class: 'dock-note', id: 'cmp-note' }) : null;
+  chat = { wrap, log, bar, panel, jump, recentBtn: null, head, empty, note };
+  snapshot.turns.forEach((turn) => log.append(turnShell(turn)));
+  if (head) wrap.append(head, panel);
+  else wrap.append(bar, panel);
   if (snapshot.truncated) wrap.append(el('p', { class: 'convo-note', text: t('threadTruncated') }));
   if (snapshot.parentLink) wrap.append(el('p', { class: 'convo-note' }, el('a', { class: 'text-link', href: buildUrl({ view: 'answer', th: snapshot.parentLink }), 'data-nav': true, text: t('parentLink') })));
-  const dock = el('div', { class: 'dock' }, jump, composer.root);
+  if (empty) wrap.append(empty);
+  // A persona that is no longer published: its saved answers stay readable, but nobody can ask it.
+  const dock = el('div', { class: 'dock' }, jump, closed ? null : composer.root, note);
   wrap.append(log, dock);
   dockObserver.disconnect();
   dockObserver.observe(dock);
-  chat = { wrap, log, bar, panel, jump, recentBtn: null };
+  composer.textarea.setAttribute('aria-describedby', persona ? 'cmp-hint cmp-note' : 'cmp-hint');
   paintChatBar();
   content.replaceChildren(wrap);
-  composer.setLabel(snapshot.turns.length ? t('cmpLabelFollow') : t('cmpLabel'), t('cmpPlaceholder'));
+  paintComposerLabel();
+  if (persona) paintPersona();
   paintComposerChips();
   snapshot.turns.forEach((turn) => {
     paintTurn(turn);
@@ -1047,6 +1274,170 @@ function renderThread() {
   updateJump();
 }
 
+function paintComposerLabel() {
+  const s = snapshot;
+  const name = s && s.persona ? nameOf(s.persona) : '';
+  if (name) composer.setLabel(t('personaCmpLabel', name), s.turns.length ? t('cmpPlaceholder') : t('personaCmpPlaceholder', name));
+  else composer.setLabel(s && s.turns.length ? t('cmpLabelFollow') : t('cmpLabel'), t('cmpPlaceholder'));
+}
+
+/** Everything in a persona chat that depends on the profile: header, empty state, labels, disclaimer. */
+function paintPersona() {
+  const s = snapshot;
+  if (!chat || !chat.head || !s || !s.personaId) return;
+  const p = s.persona;
+  const ready = s.personaState === 'ready' && p;
+  const name = p ? nameOf(p) : '';
+  // Header (rebuilt; focus on the back link or a bar button is handed back)
+  const a = document.activeElement;
+  const keepBack = !!(a && a.classList && a.classList.contains('ph-back') && chat.head.contains(a));
+  const barButtons = () => Array.from(chat.bar.querySelectorAll('button'));
+  const keepBar = a && chat.bar.contains(a) ? barButtons().indexOf(a) : -1;
+  const keepHead = !!(a && a.id === 'ph-h');
+  const idBlock = p
+    ? el('div', { class: 'ph-id' },
+      avatar(p, 'lg'),
+      el('div', { class: 'ph-text' },
+        el('h2', { class: 'ph-name', id: 'ph-h' }, el('span', { text: name }), ' ', aiTag()),
+        companyRole(p) ? el('p', { class: 'ph-role', text: companyRole(p) }) : null,
+        el('p', { class: 'ph-era' }, metaLine(eraText(p) ? el('span', { class: 'tnum', text: eraText(p) }) : null, ...channelBadges(p))),
+        pk(p.tagline) ? el('p', { class: 'ph-tag', text: pk(p.tagline) }) : null))
+    : el('div', { class: 'ph-id is-loading' },
+      el('span', { class: 'av av-lg is-ghost', 'aria-hidden': 'true' }),
+      el('div', { class: 'ph-text' },
+        el('h2', { class: 'ph-name', id: 'ph-h' }, el('span', { class: s.personaState === 'error' ? '' : 'sr-only', text: s.personaState === 'error' ? t('ceoTitle') : t('personaLoading') })),
+        s.personaState === 'error' ? null : el('span', { class: 'ghost-line short', 'aria-hidden': 'true' })));
+  const goneBlock = s.personaState === 'missing'
+    ? el('div', { class: 'ph-id' },
+      el('span', { class: 'av av-lg', 'aria-hidden': 'true' }, el('span', { class: 'av-in', text: '?' })),
+      el('div', { class: 'ph-text' },
+        el('h2', { class: 'ph-name', id: 'ph-h' }, el('span', { text: p ? nameOf(p) : t('personaGoneTitle') }), ' ', aiTag()),
+        el('p', { class: 'ph-role', text: t('personaGoneBody') })))
+    : null;
+  const back = el('a', { class: 'ph-back text-link', href: ceosHref(), 'data-nav': true }, icon('back'), el('span', { text: t('ceoOther') }));
+  const rows = [back, el('div', { class: 'ph-row' }, goneBlock || idBlock, chat.bar)];
+  if (s.personaState === 'error') rows.push(notice(s.personaError, { compact: true, onRetry: () => { loadPersona(s); paintPersona(); } }));
+  // The disclaimer is always there: the person's own once their profile is in,
+  // the general one while it loads, failed to load, or is no longer published.
+  const live = s.personaState === 'missing' ? null : p;
+  rows.push(disclaimerLine(live, { id: 'ph-note', cls: 'is-head' }));
+  chat.head.replaceChildren(...rows);
+  chat.note.replaceChildren(disclaimerLine(live, { cls: 'is-dock' }));
+  // Answers: who is speaking
+  for (const turn of s.turns) paintWho(turn);
+  paintEmpty();
+  paintComposerLabel();
+  paintChatBar();
+  if (keepBack) { const b = chat.head.querySelector('.ph-back'); if (b) b.focus(); }
+  if (keepHead) { const h = $('#ph-h'); if (h) { h.setAttribute('tabindex', '-1'); h.focus({ preventScroll: true }); } }
+  if (keepBar >= 0) { const b = barButtons()[keepBar]; if (b) b.focus(); }
+  if (ready && !s.turns.length) {
+    player.defineQueue('profile', profileQueue(p));
+    if (!player.isPlaying()) player.cue('profile');
+  } else if (ready) {
+    player.defineQueue('profile', profileQueue(p));
+  }
+}
+
+/** The empty persona chat: what to ask, and what they talked about. */
+function paintEmpty() {
+  const s = snapshot;
+  if (!chat || !chat.empty) return;
+  chat.empty.hidden = !!s.turns.length;
+  if (s.turns.length) { chat.empty.replaceChildren(); return; }
+  const p = s.persona;
+  if (!p || s.personaState !== 'ready') {
+    chat.empty.replaceChildren(el('div', { class: 'skeleton', 'aria-hidden': 'true' }, el('span'), el('span'), el('span')));
+    return;
+  }
+  const name = nameOf(p);
+  const starters = personaStarters(p);
+  chat.empty.replaceChildren(
+    el('h3', { class: 'p-lead', text: t('personaEmptyLead', name) }),
+    el('p', { class: 'p-body', text: t('personaEmptyBody') }),
+    starters.length ? el('div', { class: 'p-starters', role: 'group', 'aria-labelledby': 'p-st-h' },
+      el('p', { class: 'follow-title', id: 'p-st-h', text: t('examplesLabel') }),
+      el('ul', { class: 'follow-list', role: 'list' }, ...starters.map((q) => el('li', { class: 'follow-item' },
+        el('button', { type: 'button', class: 'follow-chip', onclick: () => askFollowup(q) }, icon('arrow'), el('span', { text: q })),
+        el('button', { type: 'button', class: 'follow-fill', title: t('followFill', q), onclick: () => composer.fill(q) },
+          icon('edit'), el('span', { class: 'sr-only', text: t('followFill', q) })))))) : null,
+    p.topics.length ? el('div', { class: 'p-topics', role: 'group', 'aria-labelledby': 'p-tp-h' },
+      el('p', { class: 'follow-title', id: 'p-tp-h', text: t('profileTopics') }),
+      el('ul', { class: 'pf-topics', role: 'list' }, ...p.topics.map((x) => el('li', { class: 'topic', text: pk(x) })))) : null,
+  );
+}
+
+/** Starter questions in the UI language (else the other one). */
+function personaStarters(p) {
+  if (!p || !p.starters) return [];
+  const own = p.starters[lang()];
+  return (own && own.length ? own : p.starters.ko.length ? p.starters.ko : p.starters.en).slice(0, 4);
+}
+
+/** The speaker line and mark of one persona answer. */
+function paintWho(turn) {
+  const r = refs.get(turn.id);
+  const s = snapshot;
+  if (!r || !r.who || !s) return;
+  const p = s.persona;
+  const name = p ? nameOf(p) : '';
+  r.who.replaceChildren(...(name ? [el('span', { class: 'bot-name', text: name }), aiTag()] : s.personaId ? [aiTag()] : []));
+  r.mark.replaceChildren(...(p ? [el('span', { class: 'av-in', text: initials(name) })] : []));
+  r.bot.setAttribute('aria-label', name ? t('personaMsgBot', name) : s.personaId ? t('personaMsgBotGeneric') : t('msgBot'));
+}
+
+/** A persona chat whose person is no longer published: read-only. */
+const personaClosed = () => !!(snapshot && snapshot.kind === 'thread' && snapshot.personaId && snapshot.personaState === 'missing');
+
+function renderPersonaMissing() {
+  chat = null;
+  dockObserver.disconnect();
+  content.replaceChildren(el('section', { class: 'persona-missing', 'aria-labelledby': 'pm-h' },
+    el('div', { class: 'notice notice-empty' },
+      el('span', { class: 'notice-sign', 'aria-hidden': 'true', text: '?' }),
+      el('div', { class: 'notice-text' },
+        el('h2', { class: 'notice-title', id: 'pm-h', text: t('personaMissing') }),
+        el('p', { class: 'notice-body', text: t('personaMissingBody') })),
+      el('a', { class: 'btn btn-line', href: ceosHref(), 'data-nav': true }, icon('grid'), el('span', { text: t('personaToList') })))));
+  document.title = `${t('personaMissing')} · ${t('brand')}`;
+}
+
+// --- the profile sheet ----------------------------------------------------------
+let profileDlg = null;
+let profileOpener = null;
+function openProfile(opener) {
+  const s = snapshot;
+  const p = s && s.persona;
+  if (!p || s.personaState !== 'ready') return;
+  if (!profileDlg) {
+    profileDlg = el('dialog', { class: 'sheet', id: 'profile', 'aria-labelledby': 'pf-h' });
+    document.body.append(profileDlg);
+    // Playing a moment or following a link leaves the sheet: the moment plays in the docked player.
+    profileDlg.addEventListener('click', (e) => {
+      if (e.target === profileDlg || e.target.closest('[data-play-key], a[data-nav]')) profileDlg.close();
+    });
+    profileDlg.addEventListener('close', () => {
+      const back = profileOpener;
+      profileOpener = null;
+      profileDlg.replaceChildren();
+      if (back && document.contains(back)) back.focus({ preventScroll: true });
+    });
+  }
+  player.defineQueue('profile', profileQueue(p));
+  profileDlg.replaceChildren(
+    el('div', { class: 'sheet-bar' },
+      el('p', { class: 'sheet-label', text: t('profileOpen') }),
+      el('button', { type: 'button', class: 'tool-btn', 'aria-label': t('close'), onclick: () => profileDlg.close() }, icon('close'))),
+    el('div', { class: 'sheet-body' }, ...profileContent(p, { videoHref: (id) => videoHref(id), queue: 'profile', headingId: 'pf-h' })),
+  );
+  profileOpener = opener;
+  if (typeof profileDlg.showModal === 'function') profileDlg.showModal();
+  else profileDlg.setAttribute('open', '');
+  const h = $('#pf-h');
+  if (h) h.focus({ preventScroll: true });
+  player.refresh();
+}
+
 function paintChatBar() {
   if (!chat) return;
   const n = convos.list().length;
@@ -1059,7 +1450,14 @@ function paintChatBar() {
       chat.recentBtn.focus();
     },
   }, icon('clock'), el('span', { text: t('recentTitle') }), el('span', { class: 'sr-only', text: ' ' }), el('span', { class: 'count tnum', text: String(n) })) : null;
+  const s = snapshot;
+  const profile = s && s.personaId ? el('button', {
+    type: 'button', class: 'btn btn-line', 'aria-haspopup': 'dialog', 'data-profile': true,
+    'aria-disabled': s.personaState === 'ready' ? null : 'true',
+    onclick: (e) => openProfile(e.currentTarget),
+  }, icon('person'), el('span', { text: t('profileOpen') })) : null;
   chat.bar.replaceChildren(...[
+    profile,
     chat.recentBtn,
     el('button', { type: 'button', class: 'btn btn-line', onclick: newChat }, icon('plus'), el('span', { text: t('newChat') })),
   ].filter(Boolean));
@@ -1069,12 +1467,19 @@ function paintChatBar() {
 
 function newChat() {
   if (isAsking()) stopAsk();
+  // Inside a persona, a new chat stays with the same person.
+  if (snapshot && snapshot.personaId && snapshot.personaState !== 'missing') {
+    go({ view: 'persona', ceo: snapshot.personaId });
+    composer.focus();
+    return;
+  }
   go({ view: 'home', ch: route.ch, from: route.from, to: route.to });
   input.focus();
 }
 
 /** Non-default band filters, shown above the composer: they apply to the next question. */
 function paintComposerChips() {
+  if (snapshot && snapshot.personaId) { composer.setChips([]); return; } // no channel / period filters in a persona chat
   const f = currentFilters();
   const chips = filterChips(f);
   composer.setChips(chips.length ? [el('span', { class: 'cmp-chips-label', text: t('cmpFilters') }), ...joinWithDots(chips)] : []);
@@ -1102,16 +1507,22 @@ function turnShell(turn) {
     frame: 0,
   };
   refs.set(turn.id, r);
+  // Persona answers are labelled with who is speaking and the "AI 재구성" tag.
+  const persona = !!(snapshot && snapshot.personaId);
+  r.mark = el('span', { class: `bot-mark${persona ? ' is-persona' : ''}`, 'aria-hidden': 'true' });
+  r.who = persona ? el('p', { class: 'bot-who' }) : null;
   r.bot.append(
-    el('span', { class: 'bot-mark', 'aria-hidden': 'true' }),
-    el('div', { class: 'bot-main' }, r.progress, r.botMeta, r.body, r.alert, r.note, r.actions, r.route, r.related, r.follow),
+    r.mark,
+    el('div', { class: 'bot-main' }, r.who, r.progress, r.botMeta, r.body, r.alert, r.note, r.actions, r.route, r.related, r.follow),
   );
+
   root.append(
     el('div', { class: 'msg msg-user' },
       el('div', { class: 'bubble' }, el('span', { class: 'sr-only', text: `${t('msgYou')}: ` }), r.q, r.editBox),
       r.userMeta, r.userTools),
     r.bot,
   );
+  if (persona) paintWho(turn);
   return root;
 }
 
@@ -1125,10 +1536,10 @@ function paintUser(turn) {
   r.userMeta.replaceChildren(...joinWithDots(meta));
   r.userMeta.hidden = !meta.length;
   const tools = [];
-  if (isLastTurn(turn) && !isBusy() && !turn.editing && turn.phase !== 'missing' && turn.phase !== 'loading') {
+  if (isLastTurn(turn) && !isBusy() && !turn.editing && turn.phase !== 'missing' && turn.phase !== 'loading' && !personaClosed()) {
     tools.push(el('button', { type: 'button', class: 'btn btn-quiet btn-sm', 'data-edit': turn.id, onclick: () => startEdit(turn) }, icon('edit'), el('span', { text: t('edit') })));
   }
-  if (F.v2 && turn.q && turn.phase !== 'missing') {
+  if (F.v2 && turn.q && turn.phase !== 'missing' && !(snapshot && snapshot.personaId)) {
     tools.push(el('a', { class: 'text-link', href: buildUrl({ view: 'search', q: turn.q, ch: turn.f.ch, from: turn.f.from, to: turn.f.to, p: 1 }), 'data-nav': true, text: t('asSearch') }));
   }
   r.userTools.replaceChildren(...tools);
@@ -1226,7 +1637,9 @@ function paintTurn(turn) {
         el('p', { class: 'notice-title', text: t(turn.missingKind === 'thread' ? 'sharedThreadMissing' : 'sharedMissing') }),
         el('p', { class: 'notice-body', text: t(turn.missingKind === 'thread' ? 'sharedThreadMissingBody' : 'sharedMissingBody') }),
       ),
-      route.q ? el('button', { type: 'button', class: 'btn btn-line', onclick: () => go({ ...route, view: 'ask', a: '', th: '' }) }, icon('retry'), el('span', { text: t('askAgain') })) : null,
+      snapshot && snapshot.personaId
+        ? el('button', { type: 'button', class: 'btn btn-line', onclick: () => go({ view: 'persona', ceo: snapshot.personaId, q: route.q || '' }) }, icon(route.q ? 'retry' : 'plus'), el('span', { text: route.q ? t('askAgain') : t('newChat') }))
+        : route.q ? el('button', { type: 'button', class: 'btn btn-line', onclick: () => go({ ...route, view: 'ask', a: '', th: '' }) }, icon('retry'), el('span', { text: t('askAgain') })) : null,
     ));
     r.q.textContent = route.q || t('sharedAnswer');
     return;
@@ -1269,6 +1682,16 @@ function paintTurn(turn) {
  */
 function paintQuality(turn, r) {
   if (turn.stopped || turn.streamError) return;
+  if (personaBlocked(turn)) {
+    // The server's persona check failed (e.g. a promise, a claim to be the real
+    // person): the answer stays, under a warning that is hard to miss.
+    r.alert.append(el('div', { class: 'quality-warn' },
+      el('span', { class: 'quality-warn-sign', 'aria-hidden': 'true', text: '!' }),
+      el('div', { class: 'notice-text' },
+        el('p', { class: 'notice-title', text: t('personaFlagTitle') }),
+        el('p', { class: 'notice-body', text: t('personaFlagBody') }))));
+    return;
+  }
   if (turn.quality === 'unverified' || turn.quality === 'partial') {
     r.alert.append(el('p', { class: `quality-note is-${turn.quality}` },
       icon('info'),
@@ -1276,6 +1699,7 @@ function paintQuality(turn, r) {
     return;
   }
   if (turn.quality !== 'no_evidence') return;
+  if (snapshot && snapshot.personaId) { paintPersonaNoEvidence(turn, r); return; }
   // Example questions only on the last turn, so they never cut a newer answer short.
   const others = isLastTurn(turn) ? exampleList().filter((q) => q.trim() !== turn.q.trim()).slice(0, 3) : [];
   r.alert.append(el('div', { class: 'no-evidence' },
@@ -1290,6 +1714,27 @@ function paintQuality(turn, r) {
       el('button', { type: 'button', class: 'follow-chip', onclick: () => { if (!isBusy()) go({ view: 'ask', q, ch: turn.f.ch, from: turn.f.from, to: turn.f.to }, { focus: 'content' }); } },
         icon('arrow'), el('span', { text: q })))))
       : null,
+  ));
+}
+
+/**
+ * A persona's honest "I never talked about that": the in-character answer is
+ * the text above; here, questions their interviews can answer (asked in this
+ * chat) and the same question across every video.
+ */
+function paintPersonaNoEvidence(turn, r) {
+  const p = snapshot.persona;
+  const name = p ? nameOf(p) : '';
+  const others = isLastTurn(turn) && !personaClosed() ? personaStarters(p).filter((q) => q.trim() !== turn.q.trim()).slice(0, 3) : [];
+  r.alert.append(el('div', { class: 'no-evidence is-persona' },
+    el('p', { class: 'notice-title', text: name ? t('personaNoEvTitle', name) : t('noEvidenceTitle') }),
+    el('p', { class: 'notice-body', text: t('personaNoEvBody') }),
+    p && p.topics.length ? el('ul', { class: 'pf-topics', role: 'list', 'aria-label': t('profileTopics') }, ...p.topics.map((x) => el('li', { class: 'topic', text: pk(x) }))) : null,
+    el('a', { class: 'btn btn-line btn-sm', 'data-nav': true, href: buildUrl({ view: 'search', q: turn.q, ch: 'all', from: '', to: '', p: 1 }) },
+      icon('search'), el('span', { text: t('personaNoEvSearch') })),
+    others.length ? el('p', { class: 'follow-title', text: t('personaNoEvTry') }) : null,
+    others.length ? el('ul', { class: 'follow-list', role: 'list' }, ...others.map((q) => el('li', { class: 'follow-item' },
+      el('button', { type: 'button', class: 'follow-chip', onclick: () => askFollowup(q) }, icon('arrow'), el('span', { text: q }))))) : null,
   ));
 }
 
@@ -1519,7 +1964,7 @@ async function loadRelated(turn) {
 
 function paintActions(turn) {
   const r = refs.get(turn.id);
-  const regen = isLastTurn(turn) && !isBusy()
+  const regen = isLastTurn(turn) && !isBusy() && !personaClosed()
     ? el('button', { type: 'button', class: 'btn btn-quiet btn-sm', onclick: () => reask(turn) }, icon('retry'), el('span', { text: t('regenerate') }))
     : null;
   // Stopped before anything arrived: regenerating is the only useful action.
@@ -1606,19 +2051,22 @@ function shareControls(turn, r) {
   return [toggle, panel];
 }
 
-/** A link to one stored answer (?a=). */
+/** A link to one stored answer (?a=; in a persona chat ?ceo=<id>&a=). */
 function permalink(turn) {
-  return shareUrl('a', turn.answer_id);
+  return shareUrl('a', turn.answer_id, snapshot && snapshot.personaId ? snapshot.personaId : '');
 }
-function shareUrl(key, id) {
+function shareUrl(key, id, ceo = '') {
   const p = new URLSearchParams();
   if (MOCK_PARAM) p.set('mock', MOCK_PARAM);
+  if (ceo) p.set('ceo', ceo);
   p.set(key, id);
   return `${location.origin}${location.pathname}?${p}`;
 }
 
 function answerAsText(turn) {
-  const lines = [`Q. ${turn.q}`, '', turn.answer.trim(), ''];
+  const p = snapshot && snapshot.persona;
+  const lines = [`Q. ${turn.q}`, '', ...(p ? [`${nameOf(p)} (${t('aiTag')})`] : []), turn.answer.trim(), ''];
+  if (p || (snapshot && snapshot.personaId)) lines.push(disclaimerText(p), '');
   if (turn.sources.length) {
     lines.push(`${t('sourcesBare')}:`);
     for (const s of turn.sources) lines.push(`[${s.n}] ${s.title} (${s.channel}, ${s.upload_date}) ${clock(s.start)} ${YT_ID.test(s.video_id) ? watchUrl(s.video_id, s.start) : ''}`.trim());
@@ -1629,7 +2077,7 @@ function answerAsText(turn) {
 
 function paintFollowups(turn) {
   const r = refs.get(turn.id);
-  if (!isLastTurn(turn) || !turn.followups.length || isBusy()) return;
+  if (!isLastTurn(turn) || !turn.followups.length || isBusy() || personaClosed()) return;
   r.follow.hidden = false;
   r.follow.append(
     el('h3', { class: 'follow-title', id: `turn-${turn.id}-fu`, text: t('followupsTitle') }),
@@ -1658,7 +2106,7 @@ function askFollowup(q) {
   if (!snapshot || snapshot.kind !== 'thread' || isBusy()) return;
   const fromComposer = document.activeElement === composer.textarea;
   const prev = snapshot.turns[snapshot.turns.length - 1];
-  const turn = newTurn(q.slice(0, 500), currentFilters());
+  const turn = newTurn(q.slice(0, 500), snapshot.personaId ? NO_FILTERS : currentFilters());
   snapshot.turns.push(turn);
   // Drop a dead placeholder (a shared link that never loaded) instead of keeping it above.
   if (prev && (prev.phase === 'missing' || (prev.phase === 'error' && prev.reload))) {
@@ -1668,7 +2116,8 @@ function askFollowup(q) {
   }
   chat.log.append(turnShell(turn));
   if (prev && refs.has(prev.id)) paintTurn(prev); // its follow-ups, edit and regenerate go away
-  composer.setLabel(t('cmpLabelFollow'), t('cmpPlaceholder'));
+  paintComposerLabel();
+  if (chat.empty) paintEmpty();
   document.title = `${q} · ${t('brand')}`;
   pinned = true;
   askTurn(turn);
@@ -2070,6 +2519,124 @@ function paintLibrary() {
 }
 
 // ---------------------------------------------------------------------------
+// CEO와 대화: the gallery of people (?ceo=). Like the library, the shell is
+// built once so focus stays on a filter while only the results change.
+// ---------------------------------------------------------------------------
+const CEO_K = 24;
+let gal = null;
+
+function viewCeos(r, cached, { keepShell }) {
+  document.title = `${t('ceoTitle')} · ${t('brand')}`;
+  if (!keepShell || !gal || gal.lang !== lang()) buildCeoShell();
+  syncCeos(r);
+  if (cached) { snapshot = cached; paintCeos(); return; }
+  loadCeos(r);
+}
+
+function buildCeoShell() {
+  const field = el('input', { id: 'cq', type: 'search', maxlength: '100', autocomplete: 'off', class: 'lib-input', placeholder: t('ceoSearchPlaceholder') });
+  // Role and channel are one choice each: radios styled as chips (arrow keys move and select).
+  const radios = (name, legend, opts) => el('fieldset', { class: 'chips chips-seg' },
+    el('legend', { class: 'sr-only', text: legend }),
+    ...opts.map(([v, label, cls]) => el('label', { class: `chip-radio${cls ? ` ${cls}` : ''}` },
+      el('input', { type: 'radio', name, value: v }),
+      el('span', {}, cls ? el('span', { class: 'line-dot', 'aria-hidden': 'true' }) : null, el('span', { text: label })))));
+  const kind = radios('ceo-kind', t('kindLegend'), [['all', t('kindAll')], ['founder', t('kindFounder')], ['ceo', t('kindCeo')], ['investor', t('kindInvestor')]]);
+  const ch = radios('ceo-ch', t('channelLegend'), [['all', t('chAll')], ['ko', t('chKo'), 'ch-ko'], ['en', t('chEn'), 'ch-en']]);
+  const sort = el('select', { id: 'ceo-sort', class: 'select' },
+    ...[['featured', 'ceoSortFeatured'], ['videos', 'ceoSortVideos'], ['name', 'ceoSortName'], ['recent', 'ceoSortRecent']].map(([v, k]) => el('option', { value: v, text: t(k) })));
+  const count = el('p', { class: 'section-aside tnum', id: 'ceo-count' });
+  const results = el('div', { class: 'ceo-results', 'aria-labelledby': 'ceo-h' });
+  const searchForm = el('form', { class: 'lib-search', role: 'search', novalidate: true, 'aria-label': t('ceoSearchLabel') },
+    el('label', { class: 'sr-only', for: 'cq', text: t('ceoSearchLabel') }),
+    icon('search', 'lib-search-icon'),
+    field,
+    el('button', { type: 'submit', class: 'pill pill-quiet' }, el('span', { text: t('ceoSearchSubmit') })),
+  );
+  const tools = el('div', { class: 'lib-tools', role: 'group', 'aria-label': t('ceoFilters') },
+    kind, ch,
+    el('span', { class: 'lib-sort' }, el('label', { for: 'ceo-sort', class: 'lib-label', text: t('sortLabel') }), sort),
+  );
+  const wrap = el('section', { class: 'ceos', 'aria-labelledby': 'ceo-h' },
+    el('div', { class: 'ceos-head' },
+      el('h2', { id: 'ceo-h', class: 'results-title', text: t('ceoTitle') }),
+      el('p', { class: 'ceos-lede', text: t('ceoLede') }),
+      el('p', { class: 'p-note is-gallery' }, icon('info'), el('span', { text: t('ceoNoteAll') }))),
+    searchForm, tools, count, results);
+  const nav = (patch) => go({ ...route, view: 'ceos', ...patch, p: 1 }, { focus: 'none' });
+  searchForm.addEventListener('submit', (e) => { e.preventDefault(); nav({ cq: field.value.trim().slice(0, 100) }); });
+  kind.addEventListener('change', (e) => nav({ kind: e.target.value }));
+  ch.addEventListener('change', (e) => nav({ cch: e.target.value }));
+  sort.addEventListener('change', () => nav({ csort: sort.value }));
+  gal = { wrap, field, kind, ch, sort, count, results, lang: lang() };
+  content.replaceChildren(wrap);
+}
+
+function syncCeos(r) {
+  if (document.activeElement !== gal.field) gal.field.value = r.cq;
+  for (const i of gal.kind.querySelectorAll('input')) i.checked = i.value === r.kind;
+  for (const i of gal.ch.querySelectorAll('input')) i.checked = i.value === r.cch;
+  gal.sort.value = r.csort;
+}
+
+const ceoFiltered = (r) => !!(r.cq || r.kind !== 'all' || r.cch !== 'all');
+
+async function loadCeos(r) {
+  const s = { kind: 'ceos', r, items: [], total: 0, pages: 0, hasNext: false, phase: 'loading', error: null };
+  snapshot = s;
+  paintCeos();
+  const ctrl = newController();
+  try {
+    const body = await backend.personas({ q: r.cq, kind: r.kind, channel: r.cch, sort: r.csort, limit: CEO_K, offset: (r.p - 1) * CEO_K }, ctrl.signal);
+    if (snapshot !== s) return;
+    s.items = (Array.isArray(body && body.personas) ? body.personas : []).map(sanitizeCard).filter(Boolean);
+    s.total = Math.max(0, Math.floor(Number(body && body.total) || 0)) || s.items.length;
+    s.pages = s.total ? Math.min(CEO_MAX_PAGE, Math.ceil(s.total / CEO_K)) : 0;
+    s.hasNext = Number.isInteger(body && body.next_offset) || r.p * CEO_K < s.total;
+    s.phase = s.items.length ? 'done' : r.p > 1 ? 'badpage' : ceoFiltered(r) ? 'empty' : 'none';
+    paintCeos();
+    announce(s.items.length ? gal.count.textContent : t(s.phase === 'none' ? 'ceoNone' : 'ceoEmpty'));
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    if (snapshot !== s) return;
+    // No persona data on this server: the same as an empty list.
+    if (err instanceof ApiError && err.kind === 'not_found') s.phase = 'none';
+    else { s.phase = 'error'; s.error = err instanceof ApiError ? err : new ApiError('network'); }
+    paintCeos();
+  } finally {
+    controllers.delete(ctrl);
+  }
+}
+
+function paintCeos() {
+  const s = snapshot;
+  if (!gal || !s) return;
+  const r = s.r;
+  gal.results.setAttribute('aria-busy', s.phase === 'loading' ? 'true' : 'false');
+  gal.count.textContent = s.phase === 'done'
+    ? (r.cq ? t('ceoCountQ', r.cq, formatNumber(s.total)) : t('ceoCount', formatNumber(s.total))) + (s.pages > 1 ? ` · ${t('pageSuffix', r.p, s.pages)}` : '')
+    : '';
+  gal.count.hidden = s.phase !== 'done';
+  const out = [];
+  if (s.phase === 'loading') out.push(el('ul', { class: 'pgrid', role: 'list' }, ...ghostPersonaCards(8)));
+  else if (s.phase === 'error') out.push(notice(s.error, { onRetry: () => loadCeos(r) }));
+  else if (s.phase === 'empty' || s.phase === 'badpage' || s.phase === 'none') {
+    const [title, body] = s.phase === 'badpage' ? [t('pageMissing'), t('pageMissingBody')] : s.phase === 'none' ? [t('ceoNone'), t('ceoNoneBody')] : [t('ceoEmpty'), t('ceoEmptyBody')];
+    out.push(el('div', { class: 'notice notice-empty' },
+      el('span', { class: 'notice-sign', 'aria-hidden': 'true', text: '0' }),
+      el('div', { class: 'notice-text' }, el('p', { class: 'notice-title', text: title }), el('p', { class: 'notice-body', text: body })),
+      s.phase === 'none' ? null : el('a', { class: 'btn btn-line', href: s.phase === 'badpage' ? ceosHref({ ...r, p: 1 }) : ceosHref(), 'data-nav': true },
+        el('span', { text: s.phase === 'badpage' ? t('pageFirst') : t('ceoReset') })),
+    ));
+  } else {
+    out.push(el('ul', { class: 'pgrid', role: 'list' }, ...s.items.map((p) => personaCard(p, personaHref(p.id)))));
+    const nav = pager({ page: r.p, pages: s.pages, hasNext: s.hasNext, href: (n) => ceosHref({ ...r, p: n }), label: t('pagerCeo') });
+    if (nav) out.push(nav);
+  }
+  gal.results.replaceChildren(...out);
+}
+
+// ---------------------------------------------------------------------------
 // VIDEO: one interview, the player on top, and "search inside this video".
 // ---------------------------------------------------------------------------
 let videoFocusPending = false; // SPA navigation: focus the title once it is real
@@ -2408,12 +2975,14 @@ document.addEventListener('keydown', (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
   const a = document.activeElement;
   const typing = a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.tagName === 'SELECT' || a.isContentEditable);
+  const dialogOpen = !!document.querySelector('dialog[open]');
   if (e.key === 'Escape') {
+    if (dialogOpen) return; // the dialog closes itself (and keeps the player playing)
     if (!peek.hidden) { hidePeek(); return; }
     if (!typing && player.isPlaying()) { player.closePlayer(); return; }
     return;
   }
-  if (typing || keysDialog.open || !singleKeys) return;
+  if (typing || dialogOpen || !singleKeys) return;
   if (e.key === '/') {
     e.preventDefault();
     if (isChatView() && chat && document.contains(composer.textarea)) composer.focus();
@@ -2459,6 +3028,7 @@ for (const btn of $$('.lang-btn')) {
 
 function rerender() {
   if (route.view === 'home') viewHome();
+  else if (snapshot && snapshot.kind === 'ceos') { buildCeoShell(); syncCeos(snapshot.r); paintCeos(); }
   else if (snapshot && snapshot.kind === 'thread') renderThread();
   else if (snapshot && snapshot.kind === 'search') renderSearch();
   else if (snapshot && snapshot.kind === 'library') { buildLibraryShell(); syncLibrary(snapshot.r); paintLibrary(); }
@@ -2466,8 +3036,19 @@ function rerender() {
   player.relabel();
 }
 
+/** The header's "CEO와 대화" link: shown when the server has personas, current on their pages. */
+function paintNav() {
+  if (!navCeo) return;
+  navCeo.closest('nav').hidden = !F.personas;
+  navCeo.href = ceosHref();
+  const here = route.view === 'ceos' || route.view === 'persona';
+  if (here) navCeo.setAttribute('aria-current', 'page');
+  else navCeo.removeAttribute('aria-current');
+}
+
 function applyLanguage() {
   applyStatic();
+  paintNav();
   for (const b of $$('.lang-btn')) b.setAttribute('aria-pressed', String(b.dataset.lang === lang()));
   composer.relabel();
   renderExamples();
@@ -2511,6 +3092,8 @@ async function detectFeatures(wait = 3000) {
     Object.assign(F, {
       v2: true, filters: true, browse: true, suggest: true, moments: true, group: true,
       share: f.share !== false, history: f.history !== false,
+      // v4: "CEO와 대화" when the server has persona data.
+      personas: !!(meta.personas && typeof meta.personas === 'object' && Number(meta.personas.count) > 0),
     });
     result = 'v2';
   } catch (err) {
@@ -2520,6 +3103,7 @@ async function detectFeatures(wait = 3000) {
     clearTimeout(timer);
   }
   document.body.classList.toggle('has-v2', F.v2);
+  paintNav();
   return result;
 }
 

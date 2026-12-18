@@ -16,6 +16,9 @@
 | `eo_search/catalog.py` | 영상 목록·제목 검색·자동완성(인덱스를 읽을 때 만듦, 재색인 불필요) |
 | `eo_search/store.py` | 같은 질문 답변 캐시(메모리), 공유 링크·대화 스레드 저장(`STATE_DIR`의 SQLite, 스키마 자동 이전) |
 | `eo_search/api.py` | `docs/API.md`의 모든 엔드포인트, CORS, 요청 수 제한, 오류 형식, SSE, 요청 ID·접근 로그 |
+| `eo_search/personas.py` | "CEO와 대화" 페르소나 목록: `PERSONA_DIR`의 people.json·프로필(+override)을 읽어 검증하고, 갤러리 검색·정렬과 공개용 카드·상세를 만듦 |
+| `eo_search/persona_prompts.py` | 페르소나 답변·후속 질문·근거 없음 문구, 프로필 빌드(extract·reduce·validate) 프롬프트와 페르소나 답변 검증 |
+| `personas_build.py` | 페르소나 프로필을 오프라인으로 만드는 CLI (아래 "프로필 만들기") |
 | `eval/` | 답변 품질 평가 하네스와 골든셋 (`docs/PROMPT-REVIEW.md`) |
 | `tests/` | 지어낸 문장으로 만든 픽스처와 테스트 |
 
@@ -36,6 +39,38 @@
 - **원문 옮기기 방지:** 프롬프트에서 직접 인용을 15단어 안팎으로 제한하고, 발췌는 구간당 900자까지만 넘깁니다. 스트림에서는 답변을 단어 단위로 출처 자막과 맞춰 보고(글자·숫자만 비교, 20자 조각), 연속 일치가 약 80자(공백·문장부호 포함 약 100자)를 넘으면 그 뒤로 이어지는 일치 단어는 내보내지 않고 "…" 하나로 바꿉니다. 이런 답변은 저장·캐시하지 않습니다.
 - **이력:** `history`는 이전 답변의 `answer_id`로 받고, 서버가 저장해 둔 질문과 답변을 문맥으로 씁니다. v1 형식(`q`, `a`)도 받지만 그때는 클라이언트가 보낸 글이 섞이므로 답변을 저장·캐시하지 않습니다.
 - **캐시와 공유:** 이력 없는 같은 질문·필터는 `ANSWER_CACHE_TTL`초 동안 메모리에서 바로 줍니다. 끝까지 만든 답변(출처가 있고, 이력이 `answer_id` 형식이거나 없고, 원문을 길게 옮기지 않은 것)은 `STATE_DIR/answers.sqlite`에 30일 동안 두고 `/api/answers/{id}`로 돌려줍니다. 요청자 IP는 저장하지 않습니다. `STATE_DIR`이 비어 있거나 쓸 수 없으면 공유를 끕니다(`/api/meta`의 `features.share`).
+
+## CEO와 대화 (페르소나)
+
+EO 영상에 나온 창업가·대표·투자자를 골라, 그 사람이 인터뷰에서 한 말만으로 AI가 재구성한 대화를 나누는 기능입니다. 규격은 `docs/API.md`의 "v4 추가 사항"에 있습니다.
+
+- **데이터:** `PERSONA_DIR`(컨테이너 안 `/personas`, 호스트 `EO_PERSONA_DIR`, 기본 `./personas`)에 `people.json`과 `profiles/{id}.json`을 둡니다. 손으로 고친 내용은 `profiles/{id}.override.json`에 같은 키로 적으면 읽을 때 덮어씁니다(객체는 합치고 배열은 통째로 바꿉니다). 빌드 중간 결과(창마다 뽑은 메모)는 따로 `PERSONA_WORK_DIR`(호스트 `EO_PERSONA_WORK_DIR`, 기본 `./personas-work`)에 쌓이고 빌드 컨테이너만 마운트합니다. 둘 다 인터뷰에서 뽑은 내용이므로 서버에만 두고 레포에 올리지 않습니다(`.gitignore`).
+- **API 쪽:** 시작할 때 한 번 읽습니다. 폴더가 없거나 비어 있으면 기능만 꺼지고 나머지는 그대로 돕니다. 데이터를 다시 만든 뒤에는 `docker compose restart eo-search-api`. API 컨테이너는 이 폴더를 읽기 전용으로 마운트합니다.
+- **읽을 때 다시 확인하는 것:** ID 형식(`^[a-z0-9-]{2,48}$`, `people.json`에 있는 ID로만 프로필 경로를 만듭니다), 파일 크기, 인용 6개·120자 제한, 인용과 재생 버튼이 그 사람 영상을 가리키는지. 말투 지침(`style.voice`, `do`, `dont`)은 프롬프트에만 쓰고 API로 내보내지 않습니다.
+- **검색:** 그 사람이 주인공인 영상과 프로필 `source_videos`의 영상으로만 좁혀(잠깐 나온 영상은 빼고, 다른 사람 말을 그 사람 말로 착각하지 않게 합니다) `PERSONA_K`(기본 8)개 구간을 고르고, 영상 하나에서 최대 `PERSONA_MAX_PER_VIDEO`(기본 4)개까지 씁니다. 질문 언어와 그 사람이 인터뷰한 언어가 다르면 검색어를 그 언어로 넓힙니다.
+- **`/api/ask`와 다른 점:** 이력은 `answer_id`만 받습니다(v1 `q`·`a` 형식은 400). 페르소나 규칙 위반, 근거 없는 숫자, 검증 실패가 있는 답은 보여 주기만 하고 저장·캐시하지 않습니다. 저장된 페르소나 답변을 `/api/answers`·`/api/threads`로 줄 때는 안내 문구(`disclaimer`)를 붙입니다. `PERSONA_K`는 12를 넘지 않습니다.
+- **그 밖에는 `/api/ask`와 같습니다:** 요청 수 제한, 동시 진행 한도, LLM 대기열, 회로 차단기, 연결 끊김 시 취소, 캐시(페르소나 ID와 프롬프트 버전 포함), 저장(`persona_id` 열), 후속 질문, 답변 검증과 문자 가드.
+
+### 프로필 만들기 (`personas_build.py`)
+
+`people.json`을 먼저 `EO_PERSONA_DIR`에 두고, 컨테이너 사용자(`EO_UID`)가 그 폴더에 쓸 수 있게 해 둡니다.
+
+```bash
+docker compose --profile personas run --rm personas-build                  # 없거나 오래된 프로필만
+docker compose --profile personas run --rm personas-build --only id1,id2   # 이 사람들만
+docker compose --profile personas run --rm personas-build --limit 5        # 이번에는 5명까지
+docker compose --profile personas run --rm personas-build --force          # 최신이어도 다시
+docker compose --profile personas run --rm personas-build --dry-run        # 만들 대상만 보기(LLM 호출 없음)
+```
+
+- 사람마다 주인공 영상의 전사본 구간을 색인(읽기 전용)에서 읽어 약 6,000자 창으로 나누고, 창마다 메모를 뽑은 뒤(extract) 한 사람 프로필로 합치고(reduce), 같은 주인공 영상의 전사본과 맞춰 봅니다(validate: 인용이 그 시각 근처에 실제로 있는지, 영상 ID가 그 사람 것인지, 길이·개수). 최소 요건에 못 미치면 합치기를 한 번 더 하고 그래도 모자라면 파일을 쓰지 않습니다.
+- 파일은 임시 파일에 쓴 뒤 이름을 바꿔 한 번에 바꿉니다. 프롬프트 버전과 원본 영상이 같은 프로필은 건너뜁니다. 창별 메모는 창 하나가 끝날 때마다 `PERSONA_WORK_DIR/{id}.extracts.json`에 저장하므로, 중간에 끊겨도 다음 실행에서 남은 창만 다시 뽑습니다.
+- 창의 40%를 넘게 실패했거나 성공한 창이 2개 미만이면(창이 1개뿐이면 그 1개) 프로필을 쓰지 않고 실패로 셉니다. 성공한 창의 메모는 남아 있어 다음 실행에서는 실패한 창만 다시 시도합니다.
+- `--only`에 넣은 ID 가운데 대상이 아니거나 `people.json`에 없는 ID는 로그에 개수와 함께 알립니다.
+- 예전 배치의 메모가 `EO_PERSONA_DIR/work/`에 남아 있으면 `EO_PERSONA_WORK_DIR`로 옮겨 두세요(`mv personas/work/* personas-work/`). 다음 실행이 그대로 이어서 씁니다. API 컨테이너는 이제 이 메모를 볼 수 없습니다.
+- 운영 중인 LLM을 같이 쓰므로 동시 호출은 기본 2개이고 3개를 넘길 수 없습니다(`--concurrency`). 호출이 실패하면 두 번까지 다시 시도하고, 회로 차단기가 열리면 닫힐 때까지 기다립니다.
+- 로그에는 사람 ID와 개수만 남깁니다. 전사본이나 프로필 내용은 남기지 않습니다.
+- 빌드 컨테이너는 `EO_PERSONA_DIR`와 `EO_PERSONA_WORK_DIR`만 쓰기로, 색인은 읽기 전용으로 마운트합니다(`init`, `pids_limit` 포함).
 
 ## 측정값 (CPU 10 vCPU·11 GB 서버, 2026-12)
 
@@ -93,7 +128,7 @@ pytest -q tests
 - 클라이언트가 연결을 끊으면 답변 생성 작업을 취소합니다. LLM 응답 스트림을 닫고 자리를 바로 돌려줍니다. 기다리거나 생성하는 동안에는 `SSE_PING_INTERVAL`초(기본 10)마다 `: ping` 주석을 보냅니다.
 - 검색은 작업 스레드에서 최대 `SEARCH_CONCURRENCY`개만 동시에 돌고, 나머지는 `SEARCH_MAX_QUEUE`개까지 기다립니다. 넘치거나 `SEARCH_QUEUE_TIMEOUT`초를 넘기면 `503 busy`입니다.
 - `GET /api/ready`는 색인·저장소·LLM 상태를 알려 줍니다(내부 주소·모델 이름 없음). 색인·저장소 점검은 2초에 한 번만 하고 그 사이에는 마지막 결과를 씁니다. `llm`은 `ok`/`down`(차단기 열림)만 보여 주고 대기열 상태는 드러내지 않습니다. 컨테이너 healthcheck가 이 주소를 씁니다. LLM이 내려가도 검색은 되므로 `ok`는 `true`일 수 있습니다.
-- 공유 답변 DB(`answers.sqlite`)는 WAL, `busy_timeout` 5초로 엽니다. 시작할 때 스키마를 자동으로 올립니다(v3: `parent_id`, `turn` 열, v4: 검증 결과 `quality` 열, v5: 대화 공유 ID 표 `thread_shares`, v6: 소유자 키 해시 `owner_hash` 열 추가. 기존 행 유지, 여러 번 돌려도 같음). 답변 ID로는 그 답변만 볼 수 있고, 대화 전체는 `POST /api/threads`로 발급한 공유 ID로만 엽니다. 발급은 답변을 물은 브라우저의 소유자 키(`owner_key`, 해시만 저장, `OWNER_KEY_PEPPER`로 서버 비밀값을 섞을 수 있음)가 맞을 때만 하고, 스레드는 같은 소유자의 턴까지만 보여 줍니다. 만료된 답변은 `STORE_PURGE_INTERVAL`초마다 지웁니다.
+- 공유 답변 DB(`answers.sqlite`)는 WAL, `busy_timeout` 5초로 엽니다. 시작할 때 스키마를 자동으로 올립니다(v3: `parent_id`, `turn` 열, v4: 검증 결과 `quality` 열, v5: 대화 공유 ID 표 `thread_shares`, v6: 소유자 키 해시 `owner_hash` 열, v7: 페르소나 답변의 `persona_id` 열 추가. 기존 행 유지, 여러 번 돌려도 같음). 답변 ID로는 그 답변만 볼 수 있고, 대화 전체는 `POST /api/threads`로 발급한 공유 ID로만 엽니다. 발급은 답변을 물은 브라우저의 소유자 키(`owner_key`, 해시만 저장, `OWNER_KEY_PEPPER`로 서버 비밀값을 섞을 수 있음)가 맞을 때만 하고, 스레드는 같은 소유자의 턴까지만 보여 줍니다. 만료된 답변은 `STORE_PURGE_INTERVAL`초마다 지웁니다.
 - 색인 DB 연결은 작은 풀에서 쿼리마다 빌려 쓰고 돌려줍니다(쉬는 연결은 최대 16개). 작업 스레드가 생겼다 사라져도 연결이 쌓이지 않습니다. 문법 오류가 아닌 DB 오류는 로그에 남기고(1분에 한 번), 그 검색은 `degraded`로 보고 캐시하지 않습니다.
 - 종료할 때(lifespan) 정리 작업을 멈추고 LLM 클라이언트, 저장소, 색인 연결을 닫습니다. 열린 답변 스트림은 uvicorn이 최대 15초 기다립니다.
 - POST 본문은 `MAX_BODY_BYTES`(기본 16 KB) 이하여야 하고 `Content-Length`가 있어야 합니다(없으면 411, 넘으면 413).

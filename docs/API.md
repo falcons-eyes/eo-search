@@ -317,3 +317,124 @@ v3도 **추가만** 한다. v2 클라이언트는 그대로 동작해야 한다.
 - 색인이 아직 올라오지 않았으면 검색·답변·영상 API는 `503 unavailable`과 `Retry-After`를 준다.
 - 캐시에서 다시 보낸 답변의 `answer_id`는 처음 저장에 성공했을 때만 값이 있다. 검색 일부가 실패했거나(`search: degraded`)
   필요한 검색어 확장을 하지 못한 답변은 캐시하지 않는다.
+
+# v4 추가 사항: CEO와 대화
+
+v4도 **추가만** 한다. v3 클라이언트는 그대로 동작해야 한다.
+
+EO 영상에 나온 창업가·대표·투자자 한 명을 골라, 그 사람이 EO 인터뷰에서 한 말만으로 AI가 재구성한 대화를 나눈다.
+답변은 그 사람의 1인칭으로 쓰고, 근거가 된 장면을 지금처럼 `[n]`으로 인용한다. 실제 그 사람의 답변이 아니며,
+모든 페르소나 화면에는 아래 `disclaimer`를 늘 보여 준다.
+
+- 페르소나 데이터(`people.json`, `profiles/`)는 서버가 오프라인으로 만들어 레포 밖(`PERSONA_DIR`)에 둔다.
+  폴더가 없거나 비어 있으면 기능이 꺼지고 나머지 API는 v3와 똑같이 동작한다. 목록은 비어 있고(`total: 0`), 상세와 질문은 `404 not_found`다.
+- 페르소나 ID는 `^[a-z0-9-]{2,48}$` 형식의 ASCII 슬러그다(예: `lee-seunggun`). 형식이 틀리거나, 모르거나, 공개 대상이 아닌 ID는 모두 `404 not_found`다.
+
+## 페르소나 카드(Card) 객체
+
+```json
+{"id": "lee-seunggun",
+ "name": {"ko": "이승건", "en": "Seunggun Lee"},
+ "company": {"ko": "비바리퍼블리카(토스)", "en": "Viva Republica (Toss)"},
+ "role": {"ko": "창업자·대표", "en": "Founder & CEO"},
+ "kind": "founder", "channel": "ko", "n_videos": 3, "featured": true,
+ "thumb_video_id": "uPhHPO98M84",
+ "tagline": {"ko": "40자 이하", "en": "60자 이하"},
+ "topics": [{"ko": "…", "en": "…"}],
+ "era": {"first": "2019-01-09", "last": "2023-07-24"}}
+```
+
+- `kind`: `founder` | `ceo` | `investor`. `channel`: 그 사람 영상이 있는 채널, `ko` | `en` | `both`.
+- `n_videos`: 답변 근거로 쓰는 그 사람의 영상 수. 본인이 주인공(`main`)인 영상과 프로필의 `source_videos`에 든 영상만 센다. 같은 인터뷰가 두 채널에 따로 올라왔으면 두 편으로 센다.
+- `thumb_video_id`: 대표 인터뷰 영상. 썸네일은 지금처럼 클라이언트가 `i.ytimg.com`에서 만든다.
+- `topics`는 카드에서 최대 4개다. `era`의 날짜는 `YYYY-MM-DD`이고 모르면 `null`이다.
+- 인기도 같은 숫자는 만들어 넣지 않는다.
+
+## GET /api/personas
+
+`?q=&kind=&channel=&sort=&limit=24&offset=0`
+
+```json
+{"total": 37, "total_capped": false, "offset": 0, "next_offset": 24, "has_more": true,
+ "personas": [Card, ...]}
+```
+
+- `q`(100자 이하): 이름·별칭·회사명(한국어와 영어 모두)에서 찾는다. 대소문자와 띄어쓰기는 가리지 않는다.
+- `kind`: `all`(기본) | `founder` | `ceo` | `investor`.
+- `channel`: `all`(기본) | `ko` | `en`. `ko`는 `channel`이 `ko`이거나 `both`인 사람을 고른다(`en`도 같다).
+- `sort`: `featured`(기본, 추천 먼저, 그다음 영상 수) | `videos`(영상 수) | `name`(이름) | `recent`(가장 최근 인터뷰).
+- `limit`은 1~60, `offset`은 0 이상이다. 페이지 정보는 v3 페이지네이션과 같은 모양이다.
+- 공개 대상(`eligible`)이고 프로필이 있으며 색인에 영상이 하나 이상 있는 사람만 나온다.
+- 요청 수 제한은 그 밖의 GET과 같은 분당 60회이며 `personas` 묶음을 따로 쓴다.
+
+## GET /api/personas/{id}
+
+Card에 아래 필드를 더해 준다.
+
+```json
+{"…Card 필드": "…",
+ "lang": "ko",
+ "bio": {"ko": "…", "en": "…"},
+ "beliefs": [{"text": {"ko": "…", "en": "…"}, "video_id": "…", "start": 130.0}],
+ "stories": [{"title": {"ko": "…", "en": "…"}, "summary": {"ko": "…", "en": "…"}, "video_id": "…", "start": 458.0}],
+ "quotes": [{"text": "원어 그대로, 120자 이하", "video_id": "…", "start": 300.0}],
+ "style": {"summary": {"ko": "…", "en": "…"}},
+ "starters": {"ko": ["…"], "en": ["…"]},
+ "videos": [Video, ...],
+ "disclaimer": {"ko": "…", "en": "…"}}
+```
+
+- `lang`은 그 사람이 인터뷰한 언어(`ko`/`en`)다. `quotes`는 이 언어 원문이므로 화면에서 `lang` 속성에 쓴다.
+- `quotes`는 최대 6개이고 하나당 120자 이하다. 서버가 응답할 때도 다시 확인해, 넘거나 그 사람 영상을 가리키지 않는 인용은 뺀다.
+- `beliefs`·`stories`의 `video_id`·`start`는 재생 버튼용이다. 그 사람 영상이 아니면 `null`로 비운다.
+- `videos`는 v2 영상(Video) 객체 목록이고 최신 영상이 먼저 온다.
+- `disclaimer`는 서버가 만든다.
+  - ko: "AI가 {name}님의 EO 인터뷰 {n}편을 바탕으로 재구성한 대화예요. 실제 {name}님의 답변이 아니며, 인터뷰 이후 생각이 바뀌었을 수 있어요."
+  - en: "An AI reconstruction based on {name}'s {n} EO interview(s). These are not {name}'s own replies, and their views may have changed since."
+- 프롬프트용 내부 정보(말투 지침 등)는 어떤 응답에도 넣지 않는다.
+
+## POST /api/personas/{id}/ask
+
+요청 본문은 `POST /api/ask`와 같은 모양이고 같은 크기 제한(16 KB, `Content-Length` 필수)을 따른다.
+
+```json
+{"q": "질문", "k": 8, "history": [{"answer_id": "…"}], "owner_key": "…"}
+```
+
+- `q`는 1~500자, `k`는 생략하면 8이고 최대 12다. `channel`, `from`, `to`는 받아도 무시한다. 출처는 그 사람이 주인공인 영상(과 프로필의 `source_videos`)으로만 좁히고, 영상 하나당 최대 4구간까지 쓴다. 여러 명이 나오는 영상에서는 그 사람이 거의 말하지 않는 경우가 많아, 잠깐 나온 영상은 쓰지 않는다.
+- 응답은 `POST /api/ask` v3와 같은 SSE다(`status`, `meta`, `sources`, `token`, `quality`, `followups`, `done`, `error`, `: ping`).
+  `meta`에 `"persona_id"`가 더 붙는다.
+- 답변은 질문 언어로 쓴다. 영어로 인터뷰한 사람에게 한국어로 물으면 한국어로 답한다. 이때 서버는 검색어를 그 사람의 언어로 넓혀 찾는다.
+- 그 사람 영상에서 관련 구간을 못 찾으면 LLM을 부르지 않는다. 대신 "인터뷰에서 그 얘기를 한 적이 없다"는 고정 답을 그 사람 말투로 `token`에 실어 보낸다.
+  이어서 `quality`(`{"quality": "no_evidence", "flags": ["no_evidence"]}`)와 `done`(`answer_id: null`)이 온다. 저장하지 않고 후속 질문도 없다.
+  LLM이 쓴 답이 `no_evidence`로 판정될 때도 v3 규칙대로 저장하지 않고 후속 질문을 주지 않는다.
+- `history`는 `{"answer_id": "…"}` 형식만 받는다. v1 형식(`q`, `a`)이 하나라도 있으면 `400 bad_request`(`field: history`)다.
+  클라이언트가 쓴 글이 그 사람의 이전 말처럼 프롬프트에 들어가지 않게 하려는 것이다.
+- `history`는 같은 페르소나의 답변 ID만 이어 받는다. 다른 페르소나나 일반 질문의 답변 ID는 모르는 ID처럼 건너뛴다.
+  `POST /api/ask`도 반대로 페르소나 답변 ID를 이력으로 받지 않는다.
+- 요청 수 제한, 한 클라이언트의 동시 진행 한도(2개), 전체 질문 한도, LLM 대기열(`busy`)은 `POST /api/ask`와 같이 쓴다.
+  요청 수 제한은 페르소나 ID를 확인하기 전에 센다. 없는 ID로 보낸 요청(`404`)도 한 번으로 친다.
+- 검증기가 페르소나 규칙 위반이나 근거 없는 숫자(`new_number`)를 찾았거나 검증 자체가 실패하면, 답은 화면에 그대로 보내지만
+  저장·캐시하지 않는다(`done.answer_id: null`). 검증이 실패했으면 `quality`가 `{"quality": "unverified", "flags": ["verifier_error"]}`다.
+- 같은 질문(이력 없음)은 페르소나 ID와 프롬프트 버전별로 캐시한다.
+- 프롬프트 모듈을 쓸 수 없는 배포에서는 `503 unavailable`이다.
+
+## GET /api/answers/{answer_id}, GET /api/threads/{thread_id} (v4)
+
+페르소나 답변이면 `"persona_id": "lee-seunggun"`, `"persona": Card`, `"disclaimer": {"ko", "en"}`이 붙는다.
+그 사이 공개가 끝난 페르소나면 `persona`는 `null`이고 `disclaimer`는 이름 없는 일반 문구다
+("AI가 EO 인터뷰를 바탕으로 재구성한 대화예요. 실제 본인의 답변이 아니며, 인터뷰 이후 생각이 바뀌었을 수 있어요.").
+일반 답변에는 세 필드가 없다. 클라이언트는 필드가 없으면 `null`로 본다.
+
+## GET /api/meta (v4)
+
+페르소나 데이터가 있으면 `"personas": {"count": 37}`이 붙는다. 없으면 이 필드가 없다.
+
+## 서버 구현 메모 (v4)
+
+- 검색 필터 `Filters`에 `videos`(영상 ID 집합)를 더했다. 의미 검색은 그 영상 구간만 남기는 마스크로, 어휘 검색은 FTS 쿼리 안의
+  `rowid IN (SELECT id FROM chunks WHERE video_id IN (…))`로 좁힌다. 결과를 뒤에서 거르지 않으므로 영상이 몇 개뿐이어도 놓치지 않는다.
+- 답변 DB 스키마 v7: `persona_id TEXT`(nullable) 열을 더한다. 기존 행은 그대로 두고 여러 번 돌려도 같다.
+- 페르소나 데이터는 시작할 때 한 번 읽는다. 다시 만든 뒤에는 API를 재시작한다. 프로필 경로는 `people.json`에서 검증한 ID로만 만든다.
+- 답변 검증에는 v3 검증기 대신 페르소나 검증기를 쓴다. 1인칭을 지키는지, "저는 AI" 같은 말이 새지 않는지, 신원을 물으면 밝히는지, 약속을 하지 않는지 본다. 결과는 같은 `quality` 이벤트로 보낸다.
+- 로그에는 페르소나 ID와 숫자만 남긴다. 질문, 전사본, 프로필 내용은 남기지 않는다.

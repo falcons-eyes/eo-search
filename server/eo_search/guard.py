@@ -73,15 +73,40 @@ def strip_foreign(word: str) -> str:
 #   4+ letters ("managerial", "patterns", "lackedwas"). Names and products are capitalized
 #   ("Toss", "Linear"), so lowercase words are flagged even when an English source uses
 #   them, unless the answer puts them in parentheses or quotes ("파워 로(power law)");
+# - a short English function word ("all", "the", "of") glued to Korean by a dash or ellipsis
+#   ("있는—all 이해관계자"); other short lowercase words ("app", "vs", "km") and a standalone
+#   "Head of Product" pass;
 # - a Latin run glued right after Hangul ("약Specific한", "스ridhar"), unless the sources
 #   contain it;
-# - Vietnamese-style letters (Latin Extended Additional, combining marks: "rất").
-_LOWER_GLUED_RE = re.compile(r"(?<![A-Za-z])[a-z][a-z\-]{2,}(?=[가-힣])")
-_LOWER_WORD_RE = re.compile(r"(?<![A-Za-z])[a-z][a-z\-]{3,}(?![A-Za-z])")
+# - letters with diacritics (Latin-1/Extended, Vietnamese, combining marks: "rất", "đúng")
+#   and other non-Hangul scripts (Cyrillic, Greek, Thai, Arabic, Hebrew, Devanagari),
+#   unless the sources contain the word (a name such as "Kutyłowski").
+# Words are split at dashes, ellipses and slashes first ("있는—all" -> "있는", "all").
+_LOWER_GLUED_RE = re.compile(r"(?<![A-Za-z\u00c0-\u024f])[a-z][a-z\-]{2,}(?=[가-힣])")
+_LOWER_WORD_RE = re.compile(r"(?<![A-Za-z\u00c0-\u024f])[a-z][a-z\-]{3,}(?![A-Za-z\u00c0-\u024f])")
+_SHORT_WORD_RE = re.compile(r"(?<![A-Za-z\u00c0-\u024f])[a-z]{2,3}(?![A-Za-z\u00c0-\u024f])")
+SHORT_ENGLISH = frozenset(
+    "all the and but for not you our its any are was can has had who how why one two of to in on at by is it "
+    "we so or as be do no an my me us he she his her him they them this that with from".split())
+# English function words: meaningless alone in a Korean sentence ("저는 such 요청에는"), so a
+# lone one after Korean text is dropped when it cannot be repaired. Content words are kept.
+ENGLISH_FUNCTION = SHORT_ENGLISH | frozenset(
+    "such very just also into about which those these there their some only even much more most other "
+    "then than when what where while because really still again each every both whether being been have "
+    "will would could should might must your yours what's it's that's".split())
+_LONE_WORD_RE = re.compile(r"^[\"'‘“(]?([a-z][a-z']*)[\"'’”)]?[.,!?:;]?$")
+_HANGUL_TAIL_RE = re.compile(r"[가-힣][^\s가-힣A-Za-z0-9]*$")
 _AFTER_HANGUL_RE = re.compile(r"(?<=[가-힣])[A-Za-z]{2,}")
-_VIET_RE = re.compile(r"[A-Za-z\u00c0-\u024f]*[\u1ea0-\u1ef9\u0300-\u036f][A-Za-z\u00c0-\u024f\u1e00-\u1eff\u0300-\u036f]*")
+_DIA = "\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u1e00-\u1eff\u0300-\u036f"
+_VIET_RE = re.compile(f"[A-Za-z{_DIA}]*[{_DIA}][A-Za-z{_DIA}]*")
+# Greek, Cyrillic, Armenian, Hebrew, Arabic, Syriac, Thaana, Indic scripts, Thai, Lao, Tibetan, Georgian.
+OTHER_SCRIPT_RE = re.compile(r"[\u0370-\u03ff\u0400-\u052f\u0530-\u058f\u0590-\u05ff\u0600-\u06ff\u0700-\u07bf"
+                             r"\u0900-\u0dff\u0e00-\u0eff\u0f00-\u0fff\u10a0-\u10ff]+")
+_SPLIT_RE = re.compile(r"[—–…‥/]+|\.{2,}")
 _LATIN_MIX_RE = re.compile(
-    r"(?<![A-Za-z])[a-z][a-z\-]{2,}[가-힣]|(?<![A-Za-z])[a-z][a-z\-]{3,}(?![A-Za-z])|[가-힣][A-Za-z]{2,}|[\u1ea0-\u1ef9\u0300-\u036f]"
+    r"(?<![A-Za-z])[a-z][a-z\-]{2,}[가-힣]|(?<![A-Za-z])[a-z][a-z\-]{3,}(?![A-Za-z])|[가-힣][A-Za-z]{2,}|"
+    r"(?<![A-Za-z])[a-z]{2,3}(?![A-Za-z])|"
+    f"[{_DIA}]|" + OTHER_SCRIPT_RE.pattern
 )
 # From an opening parenthesis or quote to its closing mark (or the end of the word).
 _QUOTED_PART_RE = re.compile(r"[(（\"'‘“「][^)）\"'’”」]*[)）\"'’”」]?")
@@ -91,18 +116,64 @@ def latin_mix(word: str, allowed_lower: str = "", quoted: bool = False) -> list[
     """Latin runs in a word of a Korean answer that look like untranslated foreign text.
 
     `allowed_lower` (sources, titles and question, lowercased) exempts names glued after
-    Hangul and Vietnamese-looking runs; `quoted` (inside parentheses or quotes) exempts
-    lowercase words, which are then deliberate terms."""
+    Hangul, words with diacritics and other scripts; `quoted` (inside parentheses or quotes)
+    exempts lowercase words, which are then deliberate terms."""
     if not _LATIN_MIX_RE.search(word):
         return []
     out: list[str] = []
-    if not quoted:
-        bare = _QUOTED_PART_RE.sub(" ", word)  # "로(power" -> "로 ": the term inside is deliberate
-        for rx in (_LOWER_GLUED_RE, _LOWER_WORD_RE):
-            out += [m for m in rx.findall(bare) if m not in out]
-    for rx in (_AFTER_HANGUL_RE, _VIET_RE):
-        out += [m for m in rx.findall(word) if m and m.lower() not in allowed_lower and m not in out]
+    glued = bool(re.search(r"[가-힣]", word)) and bool(_SPLIT_RE.search(word) or _AFTER_HANGUL_RE.search(word)
+                                                    or _LOWER_GLUED_RE.search(word))
+    for part in _SPLIT_RE.split(word):
+        if not part:
+            continue
+        if not quoted:
+            bare_part = _QUOTED_PART_RE.sub(" ", part)  # "로(power" -> "로 ": the term inside is deliberate
+            for rx in (_LOWER_GLUED_RE, _LOWER_WORD_RE):
+                out += [m for m in rx.findall(bare_part) if m not in out]
+            if glued:  # "있는—all": a short English word only counts when glued to Korean text
+                out += [m for m in _SHORT_WORD_RE.findall(bare_part) if m in SHORT_ENGLISH and m not in out]
+        for rx in (_AFTER_HANGUL_RE, _VIET_RE, OTHER_SCRIPT_RE):
+            out += [m for m in rx.findall(part) if m and m.lower() not in allowed_lower and m not in out]
     return out
+
+
+def odd_script(word: str, allowed_lower: str = "") -> list[str]:
+    """Runs with diacritics or other scripts (not names from the sources): these are never
+    right in a Korean answer, so a word that cannot be repaired loses them."""
+    return [m for rx in (_VIET_RE, OTHER_SCRIPT_RE) for m in rx.findall(word) if m and m.lower() not in allowed_lower]
+
+
+# Korean spelling and register slips that can be fixed without a model call.
+_SPELL_FIXES = (("이예요", "이에요"), ("아니예요", "아니에요"), ("이였어요", "이었어요"))
+# A plain "-ㅆ다." / "-없다." sentence end in an answer that must be polite: "갔다." -> "갔습니다."
+_PLAIN_END_RE = re.compile(r"^(.*[가-힣])다(\.|\.(?:\[\d+\])+|(?:\[\d+\])+\.)$")
+_GLOSS_RE = re.compile(r"^\(=[^)）]*[)）]?[.,]?$")
+
+
+def _jong(ch: str) -> int:
+    code = ord(ch) - 0xAC00
+    return code % 28 if 0 <= code < 11172 else -1
+
+
+def polite_end(word: str) -> str:
+    """'갔다.' -> '갔습니다.', '없다.[1]' -> '없습니다.[1]' (stem ending in ㅆ/ㅄ only; other plain
+    endings are left alone)."""
+    m = _PLAIN_END_RE.match(word)
+    if not m or _jong(m.group(1)[-1]) not in (18, 20):  # ㅄ, ㅆ
+        return word
+    return m.group(1) + "습니다" + m.group(2)
+
+
+def _letters(word: str, runs: list[str]) -> str:
+    """Identity of a foreign word for the repeat check: its foreign runs, lowercased."""
+    return "".join(runs).lower()
+
+
+def fix_spelling(word: str) -> str:
+    for a, b in _SPELL_FIXES:
+        if a in word:
+            word = word.replace(a, b)
+    return word
 
 
 def norm_chars(text: str) -> str:
@@ -158,6 +229,12 @@ class ScriptGuard:
         self.repair_calls = 0
         self.latin_detected = 0
         self.latin_repaired = 0
+        self.latin_stripped = 0
+        self.spelling_fixed = 0
+        self._last_odd = ""  # letters of the last foreign word handled (repeats are dropped)
+        self._odd_dropped = False  # a foreign word was dropped: a following "(=…)" gloss is kept
+        self._in_gloss = False
+        self._prev = ""  # the last word emitted (a lone English function word after Korean is dropped)
         self._paren = 0  # open parentheses in the emitted text (Latin terms inside are fine)
         self.max_cite = max_cite
         self.bad_citations = 0
@@ -199,15 +276,68 @@ class ScriptGuard:
         self.stripped += 1
         return strip_foreign(word)
 
+    def _lone_function_word(self, word: str) -> str:
+        """The function word if `word` is a lone lowercase English function word right after
+        Korean text, outside parentheses ("저는 such 요청에는" -> "such"); else ""."""
+        m = _LONE_WORD_RE.match(word)
+        if m and m.group(1) in ENGLISH_FUNCTION and self._paren == 0 and _HANGUL_TAIL_RE.search(self._prev):
+            return m.group(1)
+        return ""
+
     async def _clean_latin(self, word: str) -> str:
-        if not latin_mix(word, self._allowed_lower, quoted=self._paren > 0):
+        lone = self._lone_function_word(word)
+        bad = latin_mix(word, self._allowed_lower, quoted=self._paren > 0) or ([lone] if lone else [])
+        if not bad:
             return word
         self.latin_detected += 1
+        odd = odd_script(word, self._allowed_lower)
+        if odd and self._last_odd and _letters(word, odd) == self._last_odd:
+            self.latin_stripped += 1  # "đúng đúng đúng…": repeats of a word already handled
+            return ""
         fixed = await self._try_repair(word)
         if fixed and not latin_mix(fixed, self._allowed_lower) and not contamination(fixed, self.allowed):
             self.latin_repaired += 1
+            self._last_odd = _letters(word, odd) if odd else ""
             return fixed
-        return word
+        # Unrepaired: other scripts and diacritics never belong in Korean; a short English
+        # function word glued by a dash or standing after Hangul ("있는—all") goes too. Longer
+        # words are kept (the verifier flags them as untranslated) so no meaning is lost.
+        drop = list(odd)
+        short = [m for m in bad if m in SHORT_ENGLISH]
+        if short:  # latin_mix only reports them when glued to Korean text
+            drop += short
+        if lone:
+            drop.append(lone)
+        if not drop:
+            return word
+        rest = word
+        for m in sorted(set(drop), key=len, reverse=True):
+            rest = re.sub(rf"(?<![A-Za-z\u00c0-\u024f]){re.escape(m)}(?![A-Za-z\u00c0-\u024f])", "", rest)
+        rest = re.sub(r"^[—–…‥/.\s]+|[—–…‥/\s]+$", "", rest)
+        rest = re.sub(r"[—–…‥/]{2,}", "", rest)
+        self.latin_stripped += 1
+        if odd:
+            self._last_odd = _letters(word, odd)
+            self._odd_dropped = True
+        return rest if re.search(r"[가-힣A-Za-z0-9]", rest) else ""
+
+    def _gloss(self, word: str) -> str | None:
+        """A self-gloss "(=알맞은)" after a foreign word: keep the Korean meaning when the foreign
+        word was dropped, otherwise drop the gloss (the word was repaired). None: not a gloss."""
+        if not (self._in_gloss or word.startswith(("(=", "（=", "(＝"))):
+            return None
+        start = not self._in_gloss
+        closed = bool(re.search(r"[)）]", word))
+        self._in_gloss = not closed
+        inner = re.sub(r"^[(（][=＝]\s*", "", word) if start else word
+        tail = ""
+        if closed:
+            inner, _, tail = re.split(r"([)）])", inner, maxsplit=1)
+        if self._odd_dropped:
+            if closed:
+                self._odd_dropped = False
+            return (inner + tail).strip()
+        return tail.strip()
 
     def _fix_citations(self, word: str) -> str:
         """Drop [n] marks outside 1..max_cite."""
@@ -247,12 +377,26 @@ class ScriptGuard:
                 out.append(part)
                 continue
             word = await self._clean_word(part) if FOREIGN_RE.search(part) else part
-            if self.lang == "ko" and _LATIN_MIX_RE.search(word):
-                word = await self._clean_latin(word)
+            if self.lang == "ko":
+                gloss = self._gloss(word)
+                if gloss is not None:
+                    out.append(self._keep(gloss))
+                    continue
+                if _LATIN_MIX_RE.search(word) or self._lone_function_word(word):
+                    word = await self._clean_latin(word)
+                elif word:
+                    self._last_odd = ""
+                    self._odd_dropped = False
+                fixed = polite_end(fix_spelling(word))
+                if fixed != word:
+                    self.spelling_fixed += 1
+                    word = fixed
             if self.lang == "ko":
                 self._paren = max(0, self._paren + word.count("(") + word.count("（")
                                   - word.count(")") - word.count("）"))
             out.append(self._keep(self._fix_citations(word)))
+            if word:
+                self._prev = word
         return "".join(out)
 
     async def feed(self, piece: str) -> str:

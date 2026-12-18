@@ -51,8 +51,10 @@ V3_COLUMNS = (
     # v6: sha256 of the asking browser's owner key (never the key). Only the owner can
     #     share a conversation, and a shared thread stops at the first turn of another owner.
     ("owner_hash", "TEXT"),
+    # v7: id of the persona ("CEO와 대화") that answered; NULL for normal answers.
+    ("persona_id", "TEXT"),
 )
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 # v5: share ids for whole conversations. An answer id shows only that answer; the earlier
 #     turns are reachable only through a thread_id minted when the user shares the thread.
 THREAD_SHARES = """
@@ -68,7 +70,7 @@ QUALITY_LABELS = frozenset({"ok", "partial", "unverified", "no_evidence"})
 MAX_THREAD_TURNS = 10
 
 _COLS = ("id, created_at, q, channel, date_from, date_to, answer, sources, followups, parent_id, turn, quality, "
-         "owner_hash")
+         "owner_hash, persona_id")
 
 
 def new_answer_id() -> str:
@@ -177,13 +179,13 @@ class AnswerStore:
     def put(self, rec: dict) -> None:
         with self._lock:
             self._con.execute(
-                f"INSERT OR REPLACE INTO answers ({_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                f"INSERT OR REPLACE INTO answers ({_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     rec["answer_id"], int(rec["created_ts"]), rec["q"], rec["channel"], rec["from"], rec["to"],
                     rec["answer"], json.dumps(rec["sources"], ensure_ascii=False),
                     json.dumps(rec["followups"], ensure_ascii=False),
                     rec.get("parent_id"), int(rec.get("turn") or 1), quality_label(rec.get("quality")),
-                    rec.get("owner_hash"),
+                    rec.get("owner_hash"), rec.get("persona_id"),
                 ),
             )
             self._writes += 1
@@ -202,7 +204,7 @@ class AnswerStore:
             "answer_id": row[0], "q": row[2], "channel": row[3], "from": row[4], "to": row[5],
             "created_at": iso(row[1]), "answer": row[6], "sources": json.loads(row[7]),
             "followups": json.loads(row[8]), "parent_id": row[9], "turn": int(row[10] or 1),
-            "quality": row[11], "owner_hash": row[12],
+            "quality": row[11], "owner_hash": row[12], "persona_id": row[13],
         }
 
     def get(self, answer_id: str) -> dict | None:

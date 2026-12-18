@@ -36,6 +36,16 @@ class Settings:
     # Never point this at the (read-only) index folder.
     state_dir: str = field(default_factory=lambda: os.environ.get("STATE_DIR", ""))
 
+    # Persona data ("CEO와 대화"): people.json + profiles/, built offline by personas_build.py.
+    # Missing or empty folder = the feature is off and the service runs as before.
+    persona_dir: str = field(default_factory=lambda: os.environ.get("PERSONA_DIR", "/personas"))
+    # personas_build.py only: window notes cache (transcript-derived). Empty = PERSONA_DIR/work.
+    persona_work_dir: str = field(default_factory=lambda: os.environ.get("PERSONA_WORK_DIR", ""))
+    # Sources per persona answer, and how many of them may come from one video (a persona
+    # often has only one to three interviews).
+    persona_k: int = field(default_factory=lambda: _int("PERSONA_K", 8))
+    persona_max_per_video: int = field(default_factory=lambda: _int("PERSONA_MAX_PER_VIDEO", 4))
+
     # Embedding model.
     embed_model: str = field(default_factory=lambda: os.environ.get("EMBED_MODEL", "BAAI/bge-m3"))
     embed_max_len: int = field(default_factory=lambda: _int("EMBED_MAX_LEN", 512))

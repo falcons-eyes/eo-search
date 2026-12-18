@@ -6,7 +6,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     HF_HOME=/models \
     DATA_DIR=/data \
-    INDEX_DIR=/index
+    INDEX_DIR=/index \
+    PERSONA_DIR=/personas
 
 WORKDIR /app
 
@@ -16,7 +17,7 @@ COPY requirements.txt .
 RUN pip install -r requirements.txt
 
 COPY eo_search ./eo_search
-COPY ingest.py ./
+COPY ingest.py personas_build.py ./
 
 # uvicorn's own access log is off: the app writes one structured line per request
 # (request id, route template, status, latency; never client IPs or query text).

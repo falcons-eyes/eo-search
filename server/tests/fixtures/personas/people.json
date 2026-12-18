@@ -1,0 +1,214 @@
+{
+ "version": 1,
+ "built_at": "2026-12-18T00:00:00Z",
+ "people": [
+  {
+   "id": "gureum-kim",
+   "name": {
+    "ko": "김구름",
+    "en": "Gureum Kim"
+   },
+   "aliases": [
+    "구름빵 대표"
+   ],
+   "company": {
+    "ko": "구름빵",
+    "en": "Gureumppang"
+   },
+   "role": {
+    "ko": "창업자",
+    "en": "Founder"
+   },
+   "kind": "founder",
+   "channel": "ko",
+   "videos": [
+    {
+     "video_id": "AAAAAAAAAAA",
+     "main": true,
+     "date": "2021-03-04"
+    },
+    {
+     "video_id": "CCCCCCCCCCC",
+     "main": false,
+     "date": "2019-11-20"
+    }
+   ],
+   "eligible": true
+  },
+  {
+   "id": "jane-doe",
+   "name": {
+    "ko": "제인 도",
+    "en": "Jane Doe"
+   },
+   "aliases": [],
+   "company": {
+    "ko": "문빔",
+    "en": "Moonbeam"
+   },
+   "role": {
+    "ko": "대표",
+    "en": "CEO"
+   },
+   "kind": "ceo",
+   "channel": "en",
+   "videos": [
+    {
+     "video_id": "BBBBBBBBBBB",
+     "main": true,
+     "date": "2023-07-01"
+    }
+   ],
+   "eligible": true
+  },
+  {
+   "id": "byeol-park",
+   "name": {
+    "ko": "박별빛",
+    "en": "Byeolbit Park"
+   },
+   "aliases": [],
+   "company": {
+    "ko": "별빛상회",
+    "en": "Byeolbit Store"
+   },
+   "role": {
+    "ko": "대표",
+    "en": "CEO"
+   },
+   "kind": "ceo",
+   "channel": "ko",
+   "videos": [
+    {
+     "video_id": "DDDDDDDDDDD",
+     "main": true,
+     "date": "2024-05-05"
+    }
+   ],
+   "eligible": true
+  },
+  {
+   "id": "ghost-investor",
+   "name": {
+    "ko": "유령 투자자",
+    "en": "Ghost Investor"
+   },
+   "company": {
+    "ko": "없는회사",
+    "en": "Nowhere"
+   },
+   "role": {
+    "ko": "파트너",
+    "en": "Partner"
+   },
+   "kind": "investor",
+   "channel": "ko",
+   "videos": [
+    {
+     "video_id": "ZZZZZZZZZZZ",
+     "main": true,
+     "date": "2020-01-01"
+    }
+   ],
+   "eligible": true
+  },
+  {
+   "id": "hidden-person",
+   "name": {
+    "ko": "숨은사람",
+    "en": "Hidden Person"
+   },
+   "company": {
+    "ko": "구름빵",
+    "en": "Gureumppang"
+   },
+   "role": {
+    "ko": "이사",
+    "en": "Director"
+   },
+   "kind": "founder",
+   "channel": "ko",
+   "videos": [
+    {
+     "video_id": "AAAAAAAAAAA",
+     "main": false,
+     "date": "2021-03-04"
+    }
+   ],
+   "eligible": false
+  },
+  {
+   "id": "no-profile",
+   "name": {
+    "ko": "프로필없음",
+    "en": "No Profile"
+   },
+   "company": {
+    "ko": "가상회사",
+    "en": "Fake Co"
+   },
+   "role": {
+    "ko": "대표",
+    "en": "CEO"
+   },
+   "kind": "ceo",
+   "channel": "ko",
+   "videos": [
+    {
+     "video_id": "CCCCCCCCCCC",
+     "main": true,
+     "date": "2019-11-20"
+    }
+   ],
+   "eligible": true
+  },
+  {
+   "id": "Bad_ID",
+   "name": {
+    "ko": "잘못된아이디",
+    "en": "Bad Id"
+   },
+   "kind": "ceo",
+   "channel": "ko",
+   "videos": [
+    {
+     "video_id": "AAAAAAAAAAA",
+     "main": true
+    }
+   ],
+   "eligible": true
+  },
+  {
+   "id": "../escape",
+   "name": {
+    "ko": "탈출",
+    "en": "Escape"
+   },
+   "kind": "ceo",
+   "channel": "ko",
+   "videos": [
+    {
+     "video_id": "AAAAAAAAAAA",
+     "main": true
+    }
+   ],
+   "eligible": true
+  },
+  {
+   "id": "jane-doe",
+   "name": {
+    "ko": "중복",
+    "en": "Duplicate"
+   },
+   "kind": "ceo",
+   "channel": "en",
+   "videos": [
+    {
+     "video_id": "BBBBBBBBBBB",
+     "main": true
+    }
+   ],
+   "eligible": true
+  }
+ ]
+}

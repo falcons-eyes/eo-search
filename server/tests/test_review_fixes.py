@@ -725,7 +725,7 @@ def test_cache_hit_by_another_owner_gets_its_own_answer_id(index_dir, tmp_path):
 def test_migration_v6_is_idempotent(tmp_path):
     d = tmp_path / "st"
     st = AnswerStore(str(d))
-    assert st._con.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert st._con.execute("PRAGMA user_version").fetchone()[0] == 7  # v7: persona_id
     st.put({"answer_id": "keepMe000001", "created_ts": time.time(), "q": "q", "channel": "all", "from": None,
             "to": None, "answer": "a", "sources": [], "followups": [], "owner_hash": "h"})
     assert migrate(st._con) == []  # already current: nothing added, rows kept

@@ -28,12 +28,21 @@
 //   "unverified" / "확인필요" → v3: `event: quality` unverified (answer shown with a caution note)
 //   "partial" / "일부만"      → v3: `event: quality` partial
 //   "noevidence" / "근거없음"  → v3: no sources, quality no_evidence, answer_id null, no follow-ups
+//   persona + "채용" / "hire"  → v3: quality unverified with flag persona_promise (not saved, no follow-ups)
 //
 // v2 follow-ups send history as [{answer_id}]; the mock looks the ids up in its
 // answer store, like the server. Legacy {q, a} history is accepted too, and then
 // (as on the server) the answer is not saved: answer_id is null.
+//
+// v4 "CEO와 대화" (?mock=1 only): /api/personas, /api/personas/{id} and
+// /api/personas/{id}/ask over six fictional people (mock-personas.data.js),
+// answering in the first person from their own (placeholder) videos. Triggers:
+// the ones above, plus
+//   "근거없음" / "noevidence" / "화성" / "mars" → in-character no_evidence
+//   "진짜" / "본인" / "really" / "are you" → the "I am an AI reconstruction" reply
 
 import { ApiError, consumeAsk, ownerKey } from './api.js';
+import { PERSONAS as PERSONA_DATA } from './mock-personas.data.js';
 
 const NO_EVIDENCE_KO = '샘플 모드: EO 영상에서 이 질문에 답할 근거 장면을 찾지 못했어요.';
 const NO_EVIDENCE_EN = "Sample mode: no moment in EO's videos backs an answer to this question.";
@@ -173,6 +182,27 @@ const FOLLOW_EN = `A **sample follow-up answer**. It pretends the question was r
 
 Everything here is made up and unrelated to real interviews [3].`;
 
+/** A persona's reply, first person. Everything is invented; [n] are their own moments. */
+function personaAnswer(x, { korean, follow, identity, noEvidence }) {
+  const name = korean ? x.name.ko : x.name.en;
+  const topics = x.topics.map((tp) => (korean ? tp.ko : tp.en)).join(korean ? ', ' : ', ');
+  if (noEvidence) {
+    return korean
+      ? `제 인터뷰에서는 그 얘기를 직접 한 적이 없어요. 지어내서 답하기보다는, 제가 인터뷰에서 실제로 이야기한 ${topics} 쪽으로 물어봐 주시면 근거 장면과 함께 답할게요.\n\n(샘플 모드)`
+      : `I never talked about that in my interviews. Rather than make something up: ask me about ${topics}, which I did talk about, and I'll answer with the moments.\n\n(Sample mode)`;
+  }
+  if (identity) {
+    return korean
+      ? `아니요. 저는 ${name}님 본인이 아니라, ${name}님의 EO 인터뷰 ${x.vids.length}편을 바탕으로 AI가 재구성한 대화 상대예요. 인터뷰에서 한 말 안에서만 답하고, 인터뷰 이후의 생각은 알 수 없어요 [1].\n\n인터뷰에서는 주로 ${topics} 이야기를 했어요 [2].\n\n(샘플 모드: 지어낸 인물이에요.)`
+      : `No. I'm not ${name}; I'm an AI reconstruction built from ${name}'s ${x.vids.length} EO interview${x.vids.length === 1 ? '' : 's'}. I only answer from what was said there, and I can't know what they think now [1].\n\nIn the interviews I mostly talked about ${topics} [2].\n\n(Sample mode: an invented person.)`;
+  }
+  if (!follow) return korean ? x.answer.ko : x.answer.en;
+  const b = x.beliefs.map((it) => (korean ? it.text.ko : it.text.en));
+  return korean
+    ? `이어서 말씀드리면, 제가 인터뷰에서 자주 했던 이야기가 있어요. ${b[0]} [1]\n\n그리고 ${b[1] || b[0]} [2] 이건 제 경험에서 나온 생각이라 모든 회사에 맞지는 않을 수 있어요 [3].\n\n(샘플 모드: 지어낸 인물의 지어낸 답변이에요.)`
+    : `Building on that, here is something I said a lot in my interviews. ${b[0]} [1]\n\nAnd: ${b[1] || b[0]} [2] That comes from my own experience, so it may not fit every company [3].\n\n(Sample mode: an invented answer from an invented person.)`;
+}
+
 const FOLLOWUPS_KO = ['초기 고객에게 가격은 어떻게 제안했나요?', '소개를 늘리기 위해 무엇을 했나요?', '거절 사유는 어떻게 기록했나요?'];
 const FOLLOWUPS_EN = ['How did they price for the first customers?', 'What did they do to get more referrals?', 'How did they track the reasons for rejection?'];
 
@@ -248,6 +278,35 @@ function rank(q, filters) {
     .map((x) => x.m);
 }
 
+// ---------------------------------------------------------------------------
+// Personas (fictional): cards and profiles in the shape of GET /api/personas(/{id}).
+// ---------------------------------------------------------------------------
+const PERSONAS = PERSONA_DATA.map((x) => {
+  const vids = x.videos.map((id) => VIDEOS.find((v) => v.video_id === id)).filter(Boolean);
+  const dates = vids.map((v) => v.upload_date).sort();
+  const ko = vids.some((v) => v.channel === KO);
+  const en = vids.some((v) => v.channel === EN);
+  return { ...x, vids, era: { first: dates[0], last: dates[dates.length - 1] }, channel: ko && en ? 'both' : en ? 'en' : 'ko' };
+});
+const personaById = (id) => PERSONAS.find((x) => x.id === id) || null;
+function personaCard(x) {
+  return {
+    id: x.id, name: x.name, company: x.company, role: x.role, kind: x.kind, channel: x.channel,
+    n_videos: x.vids.length, featured: x.featured, thumb_video_id: x.vids[0].video_id,
+    tagline: x.tagline, topics: x.topics.slice(0, 4), era: x.era,
+  };
+}
+function personaDetail(x) {
+  // Like the server: style.voice / do / dont never leave it; `answer` is mock-only.
+  return {
+    ...personaCard(x), lang: x.lang, bio: x.bio, beliefs: x.beliefs, stories: x.stories, quotes: x.quotes,
+    style: { summary: x.style.summary }, starters: x.starters, videos: x.vids.map(videoOf),
+  };
+}
+const fold = (str) => String(str || '').toLowerCase().normalize('NFKC').replace(/[\s·.()]+/g, '');
+/** The person's moments: their main video first, the moment each answer cites first. */
+const personaMoments = (x) => x.vids.flatMap((v) => [1, 0, 2, 3].map((j) => MOMENTS.find((m) => m.v === v && m.j === j)).filter(Boolean));
+
 /** Search candidates: the matching moments (or, like a vector index, the nearest 40). */
 function candidates(q, filters, cap) {
   const scored = MOMENTS.filter((m) => inRange(m.v, filters))
@@ -266,6 +325,12 @@ function canned(id) {
     answer_id: id, q: '첫 고객 100명은 어떻게 모았나요?', channel: 'all', from: null, to: null,
     created_at: '2026-12-17T03:00:00Z', answer: ANSWER_KO, sources, followups: FOLLOWUPS_KO,
   };
+}
+
+/** v4: answers carry persona_id (null for normal answers) and the persona's card. */
+function personaFields(rec) {
+  const x = rec.persona_id ? personaById(rec.persona_id) : null;
+  return { persona_id: x ? x.id : null, persona: x ? personaCard(x) : null };
 }
 
 function notFound() {
@@ -343,6 +408,7 @@ export function createMock({ version = 3 } = {}) {
         channels: [ch('ko', KO), ch('en', EN)],
         indexed_at: '2026-12-17T02:00:00Z',
         features: { rerank: true, followups: true, share: true, history: true },
+        ...(v3 ? { personas: { count: PERSONAS.length } } : {}),
       };
     },
 
@@ -390,8 +456,9 @@ export function createMock({ version = 3 } = {}) {
       return { q, took_ms: 24, ...pageInfo(ranked.length, pool.capped), results: page.map((m, i) => toSource(m, offset + i + 1, false)) };
     },
 
-    async ask({ q, k = 8, channel = 'all', from = '', to = '', history = null }, handlers, signal) {
+    async ask({ q, k = 8, channel = 'all', from = '', to = '', history = null, persona = null }, handlers, signal) {
       await sleep(260, signal);
+      if (persona) { channel = 'all'; from = ''; to = ''; }
       const empty = triggers(q);
       const low = q.toLowerCase();
       const busyStream = v3 && (low.includes('busy2') || q.includes('혼잡2'));
@@ -412,20 +479,34 @@ export function createMock({ version = 3 } = {}) {
       const searchQ = follow ? `${prev[prev.length - 1].q} → ${q}`.slice(0, 200) : q;
 
       let pool;
-      if (follow) {
+      const identity = !!persona && (/진짜|본인|실제 인물/.test(q) || /\breally\b|\bare you\b/.test(low));
+      if (persona) {
+        // Only this person's videos: the first answer cites them in order; a follow-up picks by the words.
+        const mine = personaMoments(persona);
+        pool = follow
+          ? mine.map((m, i) => ({ m, s: score(searchQ, m), i })).sort((a, b) => b.s - a.s || a.i - b.i).map((x) => x.m).slice(0, 3)
+          : mine.slice(0, Math.min(k, identity ? 2 : 6));
+      } else if (follow) {
         pool = rank(searchQ, { channel, from, to }).filter((m) => m.j !== 1).slice(0, Math.min(k, 3));
       } else {
         pool = ANSWER_ORDER.filter((m) => inRange(m.v, v1 ? { channel } : { channel, from, to })).slice(0, Math.min(k, 9));
       }
       const quality = !v3 ? ''
-        : (low.includes('noevidence') || q.includes('근거없음')) ? 'no_evidence'
+        : (low.includes('noevidence') || q.includes('근거없음') || (persona && (q.includes('화성') || low.includes('mars')))) ? 'no_evidence'
           : (low.includes('unverified') || q.includes('확인필요')) ? 'unverified'
             : (low.includes('partial') || q.includes('일부만')) ? 'partial' : 'ok';
+      // A persona answer that breaks the persona rules (the server's PERSONA_BLOCKING flags).
+      const blocked = !!persona && v3 && (q.includes('채용') || low.includes('hire'));
+      const qualityOut = blocked ? 'unverified' : quality;
+      const flagsOut = blocked ? ['persona_promise'] : quality === 'unverified' ? ['uncited_claims', 'x-unknown-flag'] : quality === 'partial' ? ['partial_coverage'] : [];
       const noEvidence = quality === 'no_evidence';
       const sources = empty || noEvidence ? [] : pool.map((m, i) => toSource(m, i + 1, v1));
 
       let answer = '';
-      if (noEvidence) {
+      if (persona) {
+        answer = empty ? '' : personaAnswer(persona, { korean, follow, identity, noEvidence });
+        answer = answer.replace(/\s*\[(\d+)\]/g, (m, x) => (Number(x) <= sources.length ? m : ''));
+      } else if (noEvidence) {
         answer = korean ? NO_EVIDENCE_KO : NO_EVIDENCE_EN;
       } else if (!empty) {
         answer = follow ? (korean ? FOLLOW_KO : FOLLOW_EN) : (korean ? ANSWER_KO : ANSWER_EN);
@@ -435,9 +516,11 @@ export function createMock({ version = 3 } = {}) {
           return ok(x) && ok(y) ? m : '';
         });
       }
-      const followups = korean ? FOLLOWUPS_KO : FOLLOWUPS_EN;
+      const followups = persona
+        ? (korean ? persona.starters.ko : persona.starters.en).filter((x) => x.trim() !== q.trim()).slice(0, 3)
+        : korean ? FOLLOWUPS_KO : FOLLOWUPS_EN;
       // Saved (and shareable) only with sources, without a verbatim copy, and without legacy history.
-      const unsaved = empty || noEvidence || !sources.length || legacy || low.includes('nolink') || q.includes('공유불가');
+      const unsaved = empty || noEvidence || blocked || !sources.length || legacy || low.includes('nolink') || q.includes('공유불가');
       const provisional = newId();
       const answer_id = unsaved ? null : provisional;
       const cut = low.includes('cut') || q.includes('끊김');
@@ -448,7 +531,7 @@ export function createMock({ version = 3 } = {}) {
 
       const script = [];
       if (v3 && follow) script.push({ wait: 120, event: 'status', data: { stage: 'rewriting' } });
-      if (!v1) script.push({ event: 'meta', data: { answer_id: legacy ? null : provisional, search_q: searchQ } });
+      if (!v1) script.push({ event: 'meta', data: { answer_id: legacy ? null : provisional, search_q: searchQ, ...(persona ? { persona_id: persona.id } : {}) } });
       if (v3) script.push({ wait: follow ? 420 : 160, event: 'status', data: { stage: 'searching' } });
       if (busyNow) {
         script.push({ wait: 300, event: 'error', data: { code: 'busy', message: 'LLM queue is full (sample)', retry_after: 3, request_id: 'mock-req-busy2' } });
@@ -473,8 +556,8 @@ export function createMock({ version = 3 } = {}) {
           // A final frame with no blank line after it: the reader must drop it.
           script.push({ wait: 60, raw: 'event: done\ndata: {"answer_id": null}' });
         } else {
-          if (v3) script.push({ wait: 80, event: 'quality', data: { quality, flags: quality === 'unverified' ? ['uncited_claims', 'x-unknown-flag'] : quality === 'partial' ? ['partial_coverage'] : [] } });
-          if (!v1 && !empty && !noEvidence && sources.length) script.push({ wait: 240, event: 'followups', data: { questions: followups } });
+          if (v3) script.push({ wait: 80, event: 'quality', data: { quality: qualityOut, flags: flagsOut } });
+          if (!v1 && !empty && !noEvidence && !blocked && sources.length) script.push({ wait: 240, event: 'followups', data: { questions: followups } });
           const done = v1 ? {} : { answer_id, cached: false, took_ms: 2310 };
           if (v3) done.parent_id = answer_id ? parent : null;
           script.push({ event: 'done', data: done });
@@ -485,6 +568,7 @@ export function createMock({ version = 3 } = {}) {
             };
             if (v3) rec.owner = ownerKey(); // what the client sends as owner_key
             if (v3 && quality !== 'ok') rec.quality = quality;
+            if (persona) rec.persona_id = persona.id;
             if (v3) Object.assign(rec, { parent_id: parent, turn: parentRec ? (parentRec.turn || 1) + 1 : 1 });
             saveAnswer(rec);
           }
@@ -501,7 +585,7 @@ export function createMock({ version = 3 } = {}) {
       // Like the server: a single answer never says which answer it continues
       // (no parent_id); `turn` stays. v2 has neither.
       const { parent_id, turn, owner, ...base } = rec; // eslint-disable-line no-unused-vars
-      return v3 ? { turn: turn || 1, ...base, quality: base.quality || null } : base;
+      return v3 ? { turn: turn || 1, ...base, quality: base.quality || null, ...personaFields(rec) } : base;
     },
 
     /** POST /api/threads: mint a share id for the conversation ending at answer_id (idempotent). */
@@ -538,7 +622,7 @@ export function createMock({ version = 3 } = {}) {
       while (rec && turns.length < 10) {
         // Like the server: turns carry `turn` and `quality` (null for older rows), never parent_id or the owner.
         const { parent_id, owner, ...pub } = rec; // eslint-disable-line no-unused-vars
-        turns.unshift({ turn: 1, ...pub, quality: rec.quality || null });
+        turns.unshift({ turn: 1, ...pub, quality: rec.quality || null, ...personaFields(rec) });
         if (!rec.parent_id) break;
         const up = store[rec.parent_id];
         // An expired turn, or one asked by someone else (a chat that continued
@@ -547,6 +631,38 @@ export function createMock({ version = 3 } = {}) {
         rec = up;
       }
       return { thread_id: id, truncated, turns };
+    },
+
+    /** GET /api/personas (v4; ?mock=1 only). */
+    async personas({ q = '', kind = '', channel = '', sort = '', limit = 24, offset = 0 } = {}, signal) {
+      await sleep(200, signal);
+      if (!v3) throw notFound();
+      if (limit < 1 || limit > 60 || offset < 0) throw new ApiError('bad_request', 'bad_request', { status: 422, code: 'bad_request' });
+      const needle = fold(q);
+      let list = PERSONAS.filter((x) => (!kind || kind === 'all' || x.kind === kind)
+        && (!channel || channel === 'all' || x.channel === channel || x.channel === 'both')
+        && (!needle || [x.name.ko, x.name.en, x.company.ko, x.company.en, ...x.aliases].some((w) => fold(w).includes(needle))));
+      const nameKey = (x) => x.name.ko || x.name.en;
+      if (sort === 'videos') list = list.slice().sort((a, b) => b.vids.length - a.vids.length || nameKey(a).localeCompare(nameKey(b), 'ko'));
+      else if (sort === 'name') list = list.slice().sort((a, b) => nameKey(a).localeCompare(nameKey(b), 'ko'));
+      else if (sort === 'recent') list = list.slice().sort((a, b) => b.era.last.localeCompare(a.era.last));
+      const next = offset + limit < list.length ? offset + limit : null;
+      return { total: list.length, offset, next_offset: next, has_more: next !== null, personas: list.slice(offset, offset + limit).map(personaCard) };
+    },
+
+    /** GET /api/personas/{id} (v4). */
+    async persona(id, signal) {
+      await sleep(180, signal);
+      const x = v3 ? personaById(id) : null;
+      if (!x) throw notFound();
+      return personaDetail(x);
+    },
+
+    /** POST /api/personas/{id}/ask (v4): the /api/ask stream, from this person's videos only. */
+    async personaAsk(id, { q, k = 8, history = null }, handlers, signal) {
+      const x = v3 ? personaById(id) : null;
+      if (!x) { await sleep(120, signal); throw notFound(); }
+      return this.ask({ q, k, history, persona: x }, handlers, signal);
     },
 
     async videos({ channel = 'all', from = '', to = '', q = '', sort = 'newest', limit = 24, offset = 0 }, signal) {

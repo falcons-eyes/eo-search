@@ -337,8 +337,8 @@ def test_migration_from_v2_schema_keeps_rows_and_is_idempotent(tmp_path):
 
     st = AnswerStore(str(d))
     cols = [r[1] for r in st._con.execute("PRAGMA table_info(answers)")]
-    assert cols[-4:] == ["parent_id", "turn", "quality", "owner_hash"]
-    assert st._con.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert cols[-5:] == ["parent_id", "turn", "quality", "owner_hash", "persona_id"]
+    assert st._con.execute("PRAGMA user_version").fetchone()[0] == 7
     assert st._con.execute("SELECT name FROM sqlite_master WHERE name = 'thread_shares'").fetchone()
     rec = st.get("oldAnswer002")
     assert rec["q"] == "질문2" and rec["from"] == "2020" and rec["followups"] == ["후속"]

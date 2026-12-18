@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import inspect
 import ipaddress
 import json
@@ -47,6 +48,9 @@ from .llm import (
     rewrite_messages,
     trim_history,
 )
+from .personas import GENERIC_DISCLAIMER, PERSONA_ID_RE, Persona, PersonaRegistry
+from .personas import KINDS as PERSONA_KINDS
+from .personas import SORTS as PERSONA_SORTS
 from .resilience import Busy, SlotGate
 from .store import OWNER_KEY_RE, AnswerCache, AnswerStore, iso, new_answer_id, owner_hash, same_owner
 from .verify import answer_verifier
@@ -67,6 +71,11 @@ READY_TTL = 2.0  # seconds between real index/store probes for /api/ready
 MAX_VIDEOS_LIMIT = 60
 MAX_SUGGEST_Q = 50
 MAX_TITLE_Q = 100
+MAX_PERSONAS_LIMIT = 60
+# Persona answers with these verifier flags are shown but never stored or cached (no
+# permalink with invented figures in a real person's mouth). Added to the prompt module's
+# PERSONA_BLOCKING / PERSONA_NO_CACHE / PERSONA_NO_STORE sets.
+PERSONA_NO_STORE_FLAGS = frozenset({"new_number", "verifier_error"})
 
 Channel = Literal["all", "ko", "en"]
 
@@ -244,6 +253,35 @@ class AskBody(BaseModel):
     owner_key: str | None = Field(default=None, pattern=OWNER_KEY_RE.pattern)
 
 
+class PersonaAskBody(BaseModel):
+    """POST /api/personas/{id}/ask: the /api/ask body without filters (extra keys such as
+    channel/from/to are ignored; the persona's own videos are the filter)."""
+
+    q: str = Field(min_length=1, max_length=MAX_Q)
+    k: int | None = Field(default=None, ge=1, le=MAX_K_ASK)
+    history: list[HistoryTurn] | None = Field(default=None, max_length=10)
+    owner_key: str | None = Field(default=None, pattern=OWNER_KEY_RE.pattern)
+
+
+@dataclass
+class AskPlan:
+    """What one answer request asks for, after validation (shared by /api/ask and the
+    persona ask). Persona asks set `persona`; the rest of the pipeline is the same."""
+
+    q: str
+    k: int
+    filters: Filters
+    turns: list[HistoryTurn]
+    owner_key: str | None
+    channel: str = "all"
+    date_from: str | None = None
+    date_to: str | None = None
+    persona: Persona | None = None
+    prompts: Any = None  # the persona_prompts module (persona asks only)
+    max_per_video: int = 2
+    rate_checked: bool = False  # the endpoint already charged the ask rate limit
+
+
 @dataclass
 class AnswerDraft:
     """A finished answer, before follow-ups, storing and caching.
@@ -268,6 +306,8 @@ class AnswerDraft:
     followups: bool = True
     flags: dict[str, Any] = field(default_factory=dict)
     events: list[tuple[str, dict]] = field(default_factory=list)
+    # Persona asks ("CEO와 대화"): the persona's internal profile (incl. style guidance); None otherwise.
+    persona: dict | None = None
 
 
 Verifier = Callable[[AnswerDraft], "Awaitable[None] | None"]
@@ -493,9 +533,21 @@ def create_app(
     llm: LLMClient | None = None,
     store: AnswerStore | None = None,
     verifiers: list[Verifier] | None = None,
+    personas: PersonaRegistry | None = None,
+    persona_prompts: Any = None,
 ) -> FastAPI:
-    """`verifiers` defaults to [verify.answer_verifier]; pass [] to run none."""
+    """`verifiers` defaults to [verify.answer_verifier]; pass [] to run none.
+    `personas` defaults to the registry in settings.persona_dir (empty if missing);
+    `persona_prompts` defaults to the eo_search.persona_prompts module (imported lazily)."""
     settings = settings or get_settings()
+
+    def load_personas(idx: SearchIndex) -> PersonaRegistry:
+        try:
+            dates = {vid: v.get("upload_date") or None for vid, v in idx.videos.items()}
+            return PersonaRegistry.load(settings.persona_dir, dates)
+        except Exception as e:  # noqa: BLE001 - personas are optional; search must start
+            log.warning("personas disabled: %s", type(e).__name__)
+            return PersonaRegistry()
 
     async def purge_loop() -> None:
         while True:
@@ -542,6 +594,8 @@ def create_app(
             app.state.catalog = await run_in_threadpool(Catalog, app.state.index.videos)
         if app.state.channel_stats is None:
             app.state.channel_stats = app.state.index.channel_stats()
+        if app.state.personas is None:
+            app.state.personas = await run_in_threadpool(load_personas, app.state.index)
         if app.state.store is None and settings.state_dir:
             try:
                 app.state.store = await run_in_threadpool(
@@ -573,6 +627,8 @@ def create_app(
     app.state.channel_stats = index.channel_stats() if index is not None else None
     app.state.llm = llm
     app.state.store = store
+    app.state.personas = personas if personas is not None else (load_personas(index) if index is not None else None)
+    app.state.persona_prompts = persona_prompts
     app.state.cache = AnswerCache(settings.answer_cache_ttl, settings.answer_cache_size)
     app.state.limiter = RateLimiter(settings.rate_max_keys)
     app.state.llm_gate = SlotGate(settings.llm_concurrency, settings.llm_max_queue, settings.llm_queue_timeout, "llm",
@@ -681,11 +737,13 @@ def create_app(
         finally:
             leave()
 
-    def run_search(q: str, k: int, f: Filters) -> tuple[list, list[dict], bool]:
+    def run_search(q: str, k: int, f: Filters, max_per_video: int = 2) -> tuple[list, list[dict], bool]:
         """(hits, sources, degraded)."""
         idx = ready_index()
         info = getattr(idx, "search_info", None)
-        hits, degraded = info(q, k=k, filters=f) if info is not None else (idx.search(q, k=k, filters=f), False)
+        kw = {"max_per_video": max_per_video} if max_per_video != 2 else {}
+        hits, degraded = (info(q, k=k, filters=f, **kw) if info is not None
+                          else (idx.search(q, k=k, filters=f, **kw), False))
         toks = textproc.query_tokens(q)
         return hits, [to_source(n, h, toks) for n, h in enumerate(hits, 1)], degraded
 
@@ -755,7 +813,7 @@ def create_app(
         idx = ready_index()
         built = idx.meta.get("built_at")
         llm_ok = bool(getattr(app.state.llm, "configured", False))
-        return {
+        body = {
             "videos": idx.n_videos,
             "chunks": idx.n_chunks,
             "channels": app.state.channel_stats or [],
@@ -767,6 +825,10 @@ def create_app(
                 "history": True,
             },
         }
+        n_personas = len(personas_reg())
+        if n_personas:
+            body["personas"] = {"count": n_personas}
+        return body
 
     # ------------------------------------------------------------------ search
 
@@ -884,6 +946,66 @@ def create_app(
             return r
         return {"q": q, "suggestions": await run_in_threadpool(app.state.catalog.suggest, q, 8)}
 
+    # ------------------------------------------------------------------ personas
+
+    def personas_reg() -> PersonaRegistry:
+        reg = app.state.personas
+        return reg if reg is not None else PersonaRegistry()
+
+    def with_persona(rec: dict) -> dict:
+        """Persona answers carry persona_id and the persona's card (null when it is no longer
+        published); normal answers keep their v3 shape (no persona keys)."""
+        pid = rec.get("persona_id")
+        if not pid:
+            rec.pop("persona_id", None)
+            return rec
+        p = personas_reg().get(pid)
+        rec["persona"] = p.card() if p is not None else None
+        # Rule 3: wherever a persona answer is served, it says it is a reconstruction.
+        rec["disclaimer"] = p.disclaimer() if p is not None else dict(GENERIC_DISCLAIMER)
+        return rec
+
+    def persona_prompts_module():
+        """The prompt module, or None while it is not installed (persona asks → 503)."""
+        mod = app.state.persona_prompts
+        if mod is None:
+            try:
+                mod = importlib.import_module(".persona_prompts", __package__)
+            except ImportError:
+                log.warning("persona prompts unavailable")
+                return None
+            app.state.persona_prompts = mod
+        return mod
+
+    @app.get("/api/personas")
+    async def personas_list(
+        request: Request,
+        q: str = "",
+        kind: str = "all",
+        channel: str = "all",
+        sort: str = "featured",
+        limit: int = 24,
+        offset: int = 0,
+    ):
+        q = q.strip()
+        if (len(q) > MAX_TITLE_Q or kind not in ("all", *PERSONA_KINDS) or channel not in ("all", "ko", "en")
+                or sort not in PERSONA_SORTS or not (1 <= limit <= MAX_PERSONAS_LIMIT) or not (0 <= offset <= 100000)):
+            raise BadRequest("params")
+        if (r := rate_limited(request, "personas", settings.rate_get_per_min)) is not None:
+            return r
+        total, page = personas_reg().search(q, kind, channel, sort, limit, offset)
+        return {**page_info(total, offset, limit), "personas": [p.card() for p in page]}
+
+    @app.get("/api/personas/{persona_id}")
+    async def persona_detail(request: Request, persona_id: str):
+        if (r := rate_limited(request, "personas", settings.rate_get_per_min)) is not None:
+            return r
+        p = personas_reg().get(persona_id)
+        if p is None:
+            return _err("not_found", 404)
+        idx = ready_index()
+        return p.detail(lambda vid: idx.video_obj(vid) if vid in idx.videos else None)
+
     # ------------------------------------------------------------------ answers
 
     @app.get("/api/answers/{answer_id}")
@@ -897,7 +1019,7 @@ def create_app(
         # One answer is one answer: the earlier turns are shared only via /api/threads.
         rec.pop("parent_id", None)
         rec.pop("owner_hash", None)
-        return rec
+        return with_persona(rec)
 
     @app.post("/api/threads")
     async def share_thread(request: Request):
@@ -938,6 +1060,7 @@ def create_app(
             # Order is the link; a truncated thread must not hand out the id before it.
             t.pop("parent_id", None)
             t.pop("owner_hash", None)
+            with_persona(t)
         return res
 
     def aux_wait() -> float:
@@ -963,16 +1086,19 @@ def create_app(
         rq = _clean_rewrite(text)
         return (rq, True) if rq else (q, False)
 
-    def will_expand(lang: str) -> bool:
-        return (lang in settings.expand_langs and settings.expand_timeout > 0
-                and getattr(app.state.llm, "configured", False))
+    def will_expand(lang: str, persona_lang: str | None = None) -> bool:
+        """Normal asks: for question languages in EXPAND_LANGS. Persona asks: when the
+        question language differs from the language the person speaks in their videos."""
+        wanted = (lang in ("ko", "en") and persona_lang in ("ko", "en") and lang != persona_lang
+                  if persona_lang is not None else lang in settings.expand_langs)
+        return wanted and settings.expand_timeout > 0 and getattr(app.state.llm, "configured", False)
 
-    async def expand_terms(search_q: str, lang: str) -> tuple[str, bool]:
+    async def expand_terms(search_q: str, lang: str, persona_lang: str | None = None) -> tuple[str, bool]:
         """(key terms of the query in the other corpus language, ran). terms is "" if
         skipped or unusable; ran is False when it was wanted but did not run (queue full,
         LLM failure), so the answer is not cached as if retrieval had been complete.
         Uses the short-call slot like the rewrite and is skipped when that queue is full."""
-        if not will_expand(lang):
+        if not will_expand(lang, persona_lang):
             return "", True
         async with app.state.llm_gate.try_slot(aux_wait()) as ok:
             if not ok:
@@ -986,7 +1112,10 @@ def create_app(
                 return "", False
         return parse_expansion(clean_model_text(text), lang, search_q), True
 
-    async def make_followups(q: str, answer: str, titles: list[str], lang: str) -> list[str]:
+    async def make_followups(q: str, answer: str, titles: list[str], lang: str,
+                             messages: list[dict] | None = None,
+                             parse: Callable[..., list[str]] | None = None) -> list[str]:
+        """`messages` and `parse` override the default follow-up prompt and parser (persona asks)."""
         llm = app.state.llm
         if not settings.followups_enabled or settings.followups_timeout <= 0 or not getattr(llm, "configured", False):
             return []
@@ -995,12 +1124,12 @@ def create_app(
                 log.info("followups skipped: llm queue full")
                 return []
             try:
-                text = await llm.complete(followup_messages(q, answer, titles, lang), max_tokens=200,
+                text = await llm.complete(messages or followup_messages(q, answer, titles, lang), max_tokens=200,
                                           timeout=settings.followups_timeout, temperature=0.5)
             except LLMError as e:
                 log.info("followups skipped: %s", e)
                 return []
-        return parse_followups(clean_model_text(text), lang, question=q)
+        return (parse or parse_followups)(clean_model_text(text), lang, question=q)
 
     def make_repair(lang: str):
         # Called only while the answer stream holds an LLM slot, at most
@@ -1017,9 +1146,61 @@ def create_app(
 
         return repair
 
-    async def run_verifiers(draft: AnswerDraft) -> None:
-        """Hook point between the finished answer stream and storing/caching."""
-        for fn in app.state.verifiers:
+    async def persona_followups(pp, profile: dict, q: str, answer: str, lang: str) -> list[str]:
+        try:
+            messages = pp.persona_followup_messages(profile, q, answer, lang)
+        except Exception as e:  # noqa: BLE001 - follow-ups are optional
+            log.warning("persona followups skipped: %s", type(e).__name__)
+            return []
+        parse = getattr(pp, "parse_persona_followups", None)
+        return await make_followups(q, answer, [], lang, messages, parse) if messages else []
+
+    def persona_verifiers(pp, profile: dict) -> list[Verifier]:
+        """The configured verifiers, with verify.answer_verifier replaced by the persona
+        verifier (persona_prompts.make_persona_verifier) when the prompt module has one;
+        plus an optional extra persona_prompts.persona_verifier hook."""
+        fns = list(app.state.verifiers)
+        make = getattr(pp, "make_persona_verifier", None)
+        if callable(make):
+            try:
+                pv = make(profile)
+            except Exception as e:  # noqa: BLE001 - becomes a verifier error: shown, not stored
+                err = e
+
+                def pv(draft: AnswerDraft) -> None:
+                    raise err
+
+                pv.__name__ = "make_persona_verifier"
+            fns = [pv if fn is answer_verifier else fn for fn in fns]
+        hook = getattr(pp, "persona_verifier", None)
+        if callable(hook):
+            fns.append(hook)
+        return fns
+
+    def enforce_persona_rules(draft: AnswerDraft, pp) -> None:
+        """After the verifiers: a persona answer with a no-store flag (or a failed check) is
+        not stored or cached, and a failed check still tells the client it is unverified."""
+        flags: set[str] = set()
+        for name, data in draft.events:
+            if name == "quality" and isinstance(data, dict):
+                flags |= {f for f in data.get("flags") or [] if isinstance(f, str)}
+        if isinstance(draft.flags.get("verify"), str):
+            flags |= set(draft.flags["verify"].split("+"))
+        no_store = set(PERSONA_NO_STORE_FLAGS)
+        for attr in ("PERSONA_BLOCKING", "PERSONA_NO_CACHE", "PERSONA_NO_STORE"):
+            no_store |= set(getattr(pp, attr, ()) or ())
+        hit = flags & no_store
+        failed = any(k.startswith("verifier_error") for k in draft.flags)
+        if hit or failed:
+            draft.persist = False
+            draft.flags["persona_no_store"] = "+".join(sorted(hit)) or "verifier_error"
+        if failed and not any(name == "quality" for name, _ in draft.events):
+            draft.events.append(("quality", {"quality": "unverified", "flags": ["verifier_error"]}))
+
+    async def run_verifiers(draft: AnswerDraft, fns: list[Verifier] | None = None) -> None:
+        """Hook point between the finished answer stream and storing/caching. `fns`
+        defaults to the configured verifiers (persona asks pass their own list)."""
+        for fn in (app.state.verifiers if fns is None else fns):
             try:
                 if inspect.iscoroutinefunction(fn):
                     await fn(draft)
@@ -1057,12 +1238,15 @@ def create_app(
             copies[owner] = new_id
         return new_id
 
-    def resolve_history(turns: list[HistoryTurn]) -> tuple[list[dict], bool, dict | None]:
+    def resolve_history(turns: list[HistoryTurn], persona_id: str | None = None
+                        ) -> tuple[list[dict], bool, dict | None]:
         """(history for the prompt, legacy, parent record).
 
         Turns given by answer_id are loaded from the store (unknown/expired ids are
-        skipped); legacy {q, a} turns are used as sent. The parent of the new answer is
-        the last turn, if it is an answer_id the store still has.
+        skipped, and so are answers of another mode: a persona conversation continues
+        only that persona's answers, a normal one only normal answers); legacy {q, a}
+        turns are used as sent. The parent of the new answer is the last turn, if it is
+        an answer_id the store still has.
         """
         st: AnswerStore | None = app.state.store
         out, legacy, parent = [], False, None
@@ -1070,6 +1254,8 @@ def create_app(
             rec = None
             if t.answer_id:
                 rec = st.get(t.answer_id) if st is not None else None
+                if rec is not None and (rec.get("persona_id") or None) != persona_id:
+                    rec = None
                 if rec is not None:
                     out.append({"q": rec["q"], "a": rec["answer"]})
             elif t.q:
@@ -1085,20 +1271,59 @@ def create_app(
             raise BadRequest("q")
         f = make_filters(body.channel, body.date_from, body.date_to)
         ready_index()
+        return await start_ask(request, AskPlan(
+            q=q, k=body.k, filters=f, turns=(body.history or [])[-10:], owner_key=body.owner_key,
+            channel=body.channel, date_from=body.date_from, date_to=body.date_to))
+
+    @app.post("/api/personas/{persona_id}/ask")
+    async def persona_ask(request: Request, persona_id: str, body: PersonaAskBody):
+        q = body.q.strip()
+        if not q:
+            raise BadRequest("q")
+        # Only references to stored answers: client-written {q, a} text never reaches the persona.
+        if any(not t.answer_id or t.q is not None or t.a is not None for t in body.history or []):
+            raise BadRequest("history")
+        # Charged before the lookup, so that probing ids costs the same as asking.
         if (r := rate_limited(request, "ask", settings.rate_ask_per_min)) is not None:
             return r
+        persona = personas_reg().get(persona_id) if PERSONA_ID_RE.match(persona_id) else None
+        if persona is None:
+            return _err("not_found", 404)
+        ready_index()
+        prompts = persona_prompts_module()
+        if prompts is None:
+            return _err("unavailable", 503, {"Retry-After": "60"})
+        return await start_ask(request, AskPlan(
+            q=q, k=body.k or max(1, min(MAX_K_ASK, settings.persona_k)), filters=Filters(videos=persona.video_set),
+            turns=(body.history or [])[-10:], owner_key=body.owner_key, persona=persona, prompts=prompts,
+            max_per_video=max(1, settings.persona_max_per_video), rate_checked=True))
+
+    async def start_ask(request: Request, plan: AskPlan):
+        """The answer pipeline behind /api/ask and /api/personas/{id}/ask: admission
+        (rate limits, per-client share, LLM queue), then the SSE answer stream."""
+        q, f, persona, pp = plan.q, plan.filters, plan.persona, plan.prompts
+        pid = persona.id if persona is not None else None
+        profile = persona.prompt_profile() if persona is not None else None
+        if not plan.rate_checked and (r := rate_limited(request, "ask", settings.rate_ask_per_min)) is not None:
+            return r
         lang = textproc.answer_language(q)
-        turns = (body.history or [])[-10:]
-        history, legacy, parent = await run_in_threadpool(resolve_history, turns)
+        turns = plan.turns
+        history, legacy, parent = await run_in_threadpool(resolve_history, turns, pid)
         # Answers built on client-sent (legacy) history are never stored: the client
         # could put arbitrary text in the "assistant" turn.
         persist = not legacy and app.state.store is not None
         parent_id = parent["answer_id"] if (parent is not None and persist) else None
         turn = int(parent.get("turn") or 1) + 1 if parent_id else 1
-        cache_key = None if turns else (_norm_q(q), body.k, f)
+        if turns:
+            cache_key = None
+        elif persona is None:
+            cache_key = (_norm_q(q), plan.k, f)
+        else:
+            cache_key = ("persona", pid, str(getattr(pp, "PERSONA_PROMPT_VERSION", "")), _norm_q(q), plan.k)
         cache: AnswerCache = app.state.cache
         cached = cache.get(cache_key) if cache_key is not None else None
-        owner = owner_hash(body.owner_key, settings.owner_key_pepper)
+        owner = owner_hash(plan.owner_key, settings.owner_key_pepper)
+        meta_extra = {"persona_id": pid} if persona is not None else {}
         stats = stats_of(request)
         gate: SlotGate = app.state.llm_gate
         ticket = None
@@ -1144,7 +1369,7 @@ def create_app(
                         # Another browser's answer: give this one its own stored copy, so that
                         # its follow-ups and thread shares never point into someone else's.
                         cached_id = await run_in_threadpool(own_copy, cached, owner)
-                    yield _sse("meta", {"answer_id": cached_id, "search_q": cached["search_q"]})
+                    yield _sse("meta", {"answer_id": cached_id, "search_q": cached["search_q"], **meta_extra})
                     yield _sse("sources", {"sources": cached["sources"]})
                     for piece in _split_text(cached["answer"]):
                         yield _sse("token", {"t": piece})
@@ -1158,26 +1383,32 @@ def create_app(
                     return
                 stats["cache"] = "miss" if cache_key is not None else "skip"
 
-                if will_rewrite(history) or will_expand(lang):
+                persona_lang = profile.get("lang") if profile is not None else None
+                if will_rewrite(history) or will_expand(lang, persona_lang):
                     stage = "rewrite"
                     yield _sse("status", {"stage": "rewriting"})
                 search_q, rewritten = await rewrite_query(q, history)
                 # Cross-lingual expansion (e.g. Korean terms for an English question): used for
                 # retrieval only; meta.search_q stays the clean query.
-                expansion, expansion_ran = await expand_terms(search_q, lang)
+                expansion, expansion_ran = await expand_terms(search_q, lang, persona_lang)
                 index_q = expand_query(search_q, expansion)
 
                 stage = "search"
                 yield _sse("status", {"stage": "searching"})
                 # Not through the search gate: answers are already bounded by the LLM
                 # admission above, and should not queue behind a burst of plain searches.
-                hits, sources, degraded = await run_in_threadpool(run_search, index_q, body.k, f)
+                hits, sources, degraded = await run_in_threadpool(run_search, index_q, plan.k, f, plan.max_per_video)
                 # Provisional id: done.answer_id is authoritative (null if not stored).
                 answer_id = new_answer_id() if (persist and hits) else None
-                yield _sse("meta", {"answer_id": answer_id, "search_q": search_q})
+                yield _sse("meta", {"answer_id": answer_id, "search_q": search_q, **meta_extra})
                 yield _sse("sources", {"sources": sources})
                 if not hits:
-                    yield _sse("token", {"t": _msg("no_sources", lang)})
+                    if persona is None:
+                        yield _sse("token", {"t": _msg("no_sources", lang)})
+                    else:
+                        # In character and honest: nothing in their interviews; nothing stored.
+                        yield _sse("token", {"t": pp.persona_no_evidence_text(profile, lang)})
+                        yield _sse("quality", {"quality": "no_evidence", "flags": ["no_evidence"]})
                     yield _sse("done", {"answer_id": None, "cached": False, "parent_id": None,
                                         "took_ms": int((time.monotonic() - t0) * 1000)})
                     return
@@ -1193,6 +1424,9 @@ def create_app(
                     return
                 parts: list[str] = []
                 allowed = q + "\n" + "\n".join(h.title + "\n" + h.text for h in hits)
+                if persona is not None:
+                    allowed += "\n" + " ".join([*persona.person["name"].values(), *persona.person["company"].values(),
+                                                *persona.person.get("aliases", [])])
                 sg = ScriptGuard(allowed=allowed, repair=make_repair(lang),
                                  verbatim=VerbatimTracker([h.text for h in hits]),
                                  max_cite=len(hits), lang=lang)
@@ -1201,7 +1435,9 @@ def create_app(
                 async with gate.slot(settings.llm_queue_timeout):
                     stats["queue_ms"] = int((time.monotonic() - tq) * 1000)
                     yield _sse("status", {"stage": "generating"})
-                    async with aclosing(llm.stream(build_messages(q, hits, lang, history))) as pieces:
+                    messages = (build_messages(q, hits, lang, history) if persona is None
+                                else pp.build_persona_messages(profile, q, hits, lang, history))
+                    async with aclosing(llm.stream(messages)) as pieces:
                         async for piece in pieces:
                             out = await sg.feed(piece)
                             if out:
@@ -1219,24 +1455,36 @@ def create_app(
                 stage = "verify"
                 draft = AnswerDraft(q=q, search_q=search_q, lang=lang, answer=answer, hits=hits, sources=sources,
                                     history=history, verbatim_cut=sg.verbatim_cut,
-                                    persist=bool(answer) and not sg.verbatim_cut)
-                await run_verifiers(draft)
+                                    persist=bool(answer) and not sg.verbatim_cut, persona=profile)
+                checks = None
+                if persona is not None:
+                    draft.flags["persona"] = pid
+                    checks = persona_verifiers(pp, profile)
+                await run_verifiers(draft, checks)
+                if persona is not None:
+                    enforce_persona_rules(draft, pp)
                 for name, data in draft.events:
                     yield _sse(name, data)
 
                 stage = "followups"
                 titles = list(dict.fromkeys(h.title for h in hits))
-                followups = await make_followups(q, answer, titles, lang) if answer and draft.followups else []
+                if persona is None:
+                    followups = await make_followups(q, answer, titles, lang) if answer and draft.followups else []
+                else:
+                    followups = (await persona_followups(pp, profile, q, answer, lang)
+                                 if answer and draft.followups else [])
                 if followups:
                     yield _sse("followups", {"questions": followups})
 
                 stage = "store"
                 rec = {
                     "answer_id": answer_id, "created_ts": time.time(), "q": q, "search_q": search_q,
-                    "channel": body.channel, "from": body.date_from or None, "to": body.date_to or None,
+                    "channel": plan.channel, "from": plan.date_from or None, "to": plan.date_to or None,
                     "sources": sources, "answer": answer, "followups": followups,
                     "parent_id": parent_id, "turn": turn, "owner_hash": owner,
                 }
+                if persona is not None:
+                    rec["persona_id"] = pid
                 for name, data in draft.events:
                     if name == "quality":
                         rec["quality"] = data  # replayed from the answer cache
@@ -1256,7 +1504,7 @@ def create_app(
                     "ask rid=%s k=%d sources=%d history=%d legacy=%s rewritten=%s expanded=%s turn=%d "
                     "first_token=%.2fs total=%.2fs guard=%d/%d/%d bad_cite=%d latin=%d/%d repairs=%d "
                     "verbatim_cut=%s persist=%s degraded=%s followups=%d flags=%s",
-                    rid, body.k, len(sources), len(history), legacy, rewritten, bool(expansion), turn,
+                    rid, plan.k, len(sources), len(history), legacy, rewritten, bool(expansion), turn,
                     first or -1, took / 1000, sg.detected, sg.repaired, sg.stripped, sg.bad_citations,
                     sg.latin_detected, sg.latin_repaired, sg.repair_calls, sg.verbatim_cut, draft.persist,
                     degraded or not expansion_ran, len(followups),

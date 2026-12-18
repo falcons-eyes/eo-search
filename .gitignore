@@ -15,6 +15,11 @@ index/
 *.md.bak
 transcripts*/
 meta/
+# 페르소나 데이터(people.json, profiles/, work/): 인터뷰에서 뽑은 내용이라 레포에 올리지 않는다
+/personas/
+/server/personas/
+/server/personas-work/
+/personas-work/
 # 빌드·캐시
 node_modules/
 dist/

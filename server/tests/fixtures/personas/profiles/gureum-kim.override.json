@@ -1,0 +1,13 @@
+{
+ "featured": true,
+ "curated": "claude",
+ "tagline": {
+  "ko": "고객에게서 답을 찾은 창업자"
+ },
+ "starters": {
+  "en": [
+   "How did you find your first customers?",
+   "What would you tell a first-time founder?"
+  ]
+ }
+}

@@ -208,12 +208,18 @@ class Filters:
     channel: str = "all"
     date_from: int = 0  # YYYYMMDD inclusive, 0 = open
     date_to: int = 0
+    # Restrict to these videos (persona asks: the person's own interviews). None = all.
+    videos: frozenset[str] | None = None
 
     @property
     def active(self) -> bool:
-        return self.channel in ("ko", "en") or bool(self.date_from) or bool(self.date_to)
+        return (self.channel in ("ko", "en") or bool(self.date_from) or bool(self.date_to)
+                or self.videos is not None)
 
-    def matches(self, channel_code: str, date: int) -> bool:
+    def matches(self, channel_code: str, date: int, video_id: str | None = None) -> bool:
+        """`video_id` is required when the filter restricts videos: without it nothing matches."""
+        if self.videos is not None and (video_id is None or video_id not in self.videos):
+            return False
         if self.channel in ("ko", "en") and channel_code != self.channel:
             return False
         if (self.date_from or self.date_to) and not date:
@@ -457,6 +463,13 @@ class SearchIndex:
                 m &= self.chunk_date >= f.date_from
             if f.date_to:
                 m &= self.chunk_date <= f.date_to
+            if f.videos is not None:
+                vm = np.zeros(len(self.texts), dtype=bool)
+                for vid in f.videos:
+                    rows = self.video_chunks.get(vid)
+                    if rows is not None:
+                        vm[rows] = True
+                m &= vm
             self._masks.put(f, m)
         return m
 
@@ -475,6 +488,14 @@ class SearchIndex:
         fetch = limit if mask is None else min(limit * 5, 3000)
         sql = "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?"
         args: list = [match]
+        if f.videos is not None:
+            # A handful of videos among thousands: restrict inside SQLite so that the
+            # bm25 top-N is taken over their chunks only (post-filtering would miss them).
+            vids = sorted(v for v in f.videos if v in self.video_chunks)
+            if not vids:
+                return [], True
+            sql += f" AND rowid IN (SELECT id FROM chunks WHERE video_id IN ({','.join('?' * len(vids))}))"
+            args += vids
         if rowid_range is not None:
             sql += " AND rowid BETWEEN ? AND ?"
             args += [int(rowid_range[0]), int(rowid_range[1])]

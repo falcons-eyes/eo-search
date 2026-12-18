@@ -1,0 +1,41 @@
+{
+ "id": "byeol-park",
+ "lang": "ko",
+ "prompt_version": "test-1",
+ "era": {
+  "first": "2024-05-05",
+  "last": "2024-05-05"
+ },
+ "bio": {
+  "ko": "가상의 별빛상회 대표입니다.",
+  "en": "CEO of the fictional Byeolbit Store."
+ },
+ "tagline": {
+  "ko": "동네 시장에서 첫 고객을 만난 대표",
+  "en": "Met the first customers at a local market"
+ },
+ "beliefs": [],
+ "stories": [],
+ "quotes": [],
+ "style": {
+  "summary": {
+   "ko": "친근합니다.",
+   "en": "Friendly."
+  },
+  "voice": "SECRET-VOICE-MARKER",
+  "do": [],
+  "dont": []
+ },
+ "topics": [
+  {
+   "ko": "첫 고객",
+   "en": "First customers"
+  }
+ ],
+ "starters": {
+  "ko": [
+   "첫 고객은 어디서 만났나요?"
+  ],
+  "en": []
+ }
+}

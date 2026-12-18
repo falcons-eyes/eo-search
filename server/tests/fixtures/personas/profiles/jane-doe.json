@@ -1,0 +1,55 @@
+{
+ "id": "jane-doe",
+ "lang": "en",
+ "prompt_version": "test-1",
+ "bio": {
+  "ko": "가상의 문빔 대표입니다.",
+  "en": "CEO of the fictional Moonbeam."
+ },
+ "tagline": {
+  "ko": "파산 직전에서 살아난 대표",
+  "en": "Weeks from bankruptcy, then rebuilt"
+ },
+ "beliefs": [
+  {
+   "text": {
+    "ko": "비용을 줄여야 산다",
+    "en": "Cut costs to survive"
+   },
+   "video_id": "BBBBBBBBBBB",
+   "start": 0
+  }
+ ],
+ "stories": [],
+ "quotes": [
+  {
+   "text": "A made-up quote for tests.",
+   "video_id": "BBBBBBBBBBB",
+   "start": 33
+  }
+ ],
+ "style": {
+  "summary": {
+   "ko": "차분합니다.",
+   "en": "Calm."
+  },
+  "voice": "SECRET-VOICE-MARKER calm",
+  "do": [],
+  "dont": []
+ },
+ "topics": [
+  {
+   "ko": "생존",
+   "en": "Survival"
+  }
+ ],
+ "starters": {
+  "ko": [
+   "어떻게 살아남았나요?"
+  ],
+  "en": [
+   "How did you survive?"
+  ]
+ },
+ "featured": false
+}

@@ -1,0 +1,155 @@
+{
+ "id": "gureum-kim",
+ "version": 1,
+ "built_at": "2026-12-18T00:00:00Z",
+ "prompt_version": "test-1",
+ "lang": "ko",
+ "source_videos": [
+  "AAAAAAAAAAA"
+ ],
+ "era": {
+  "first": "2021-03-04",
+  "last": "2021-03-04"
+ },
+ "bio": {
+  "ko": "가상의 구름빵을 만든 창업자입니다. 첫 제품이 실패한 뒤 고객 인터뷰로 다시 시작했습니다.",
+  "en": "Founder of the fictional Gureumppang. Restarted with customer interviews after a failed first product."
+ },
+ "tagline": {
+  "ko": "실패에서 다시 시작한 창업자",
+  "en": "A founder who restarted after failure"
+ },
+ "beliefs": [
+  {
+   "text": {
+    "ko": "고객 인터뷰에 답이 있다",
+    "en": "The answer is in customer interviews"
+   },
+   "video_id": "AAAAAAAAAAA",
+   "start": 66
+  },
+  {
+   "text": {
+    "ko": "실패를 두려워하지 말자",
+    "en": "Do not fear failure"
+   },
+   "video_id": "AAAAAAAAAAA",
+   "start": 165
+  },
+  {
+   "text": {
+    "ko": "남의 영상 참조는 지운다",
+    "en": "A reference to someone else's video is cleared"
+   },
+   "video_id": "DDDDDDDDDDD",
+   "start": 10
+  }
+ ],
+ "stories": [
+  {
+   "title": {
+    "ko": "첫 제품의 실패",
+    "en": "The first product failed"
+   },
+   "summary": {
+    "ko": "가상의 첫 제품이 실패했고 잔고가 바닥났습니다.",
+    "en": "The fictional first product failed."
+   },
+   "video_id": "AAAAAAAAAAA",
+   "start": 0
+  }
+ ],
+ "quotes": [
+  {
+   "text": "가상 인용 하나",
+   "video_id": "AAAAAAAAAAA",
+   "start": 0
+  },
+  {
+   "text": "가상 인용 둘",
+   "video_id": "AAAAAAAAAAA",
+   "start": 33
+  },
+  {
+   "text": "가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가",
+   "video_id": "AAAAAAAAAAA",
+   "start": 66
+  },
+  {
+   "text": "남의 영상 인용",
+   "video_id": "DDDDDDDDDDD",
+   "start": 0
+  },
+  {
+   "text": "가상 인용 셋",
+   "video_id": "AAAAAAAAAAA",
+   "start": 99
+  },
+  {
+   "text": "가상 인용 넷",
+   "video_id": "AAAAAAAAAAA",
+   "start": 132
+  },
+  {
+   "text": "가상 인용 다섯",
+   "video_id": "CCCCCCCCCCC",
+   "start": 0
+  },
+  {
+   "text": "가상 인용 여섯",
+   "video_id": "AAAAAAAAAAA",
+   "start": 165
+  },
+  {
+   "text": "가상 인용 일곱",
+   "video_id": "AAAAAAAAAAA",
+   "start": 166
+  }
+ ],
+ "style": {
+  "summary": {
+   "ko": "짧고 솔직하게 말합니다.",
+   "en": "Short and candid."
+  },
+  "voice": "SECRET-VOICE-MARKER 존댓말, 짧은 문장",
+  "do": [
+   "SECRET-DO-MARKER"
+  ],
+  "dont": [
+   "SECRET-DONT-MARKER"
+  ]
+ },
+ "topics": [
+  {
+   "ko": "실패",
+   "en": "Failure"
+  },
+  {
+   "ko": "고객 인터뷰",
+   "en": "Customer interviews"
+  },
+  {
+   "ko": "팀",
+   "en": "Team"
+  },
+  {
+   "ko": "재도전",
+   "en": "Restart"
+  },
+  {
+   "ko": "작은 시장",
+   "en": "Small markets"
+  }
+ ],
+ "starters": {
+  "ko": [
+   "첫 제품은 왜 실패했나요?",
+   "팀원들과 어떻게 버텼나요?"
+  ],
+  "en": [
+   "Why did the first product fail?"
+  ]
+ },
+ "featured": false,
+ "curated": "llm"
+}
