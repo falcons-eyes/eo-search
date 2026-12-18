@@ -60,6 +60,10 @@ def contamination(text: str, allowed: str = "") -> list[str]:
     return [r for r in FOREIGN_RE.findall(text) if r not in allowed]
 
 
+# A word repeated this many times in a row means the model is looping: stop generating.
+LOOP_ABORT = 6
+
+
 def strip_foreign(word: str) -> str:
     rest = FOREIGN_RE.sub("", word)
     if re.search(r"[가-힣]{2}|[A-Za-z0-9]", rest):
@@ -257,6 +261,29 @@ class ScriptGuard:
         self.repaired = 0
         self.stripped = 0
         self._suppressing = False
+        self._loop_key = ""  # the last word (normalized) and how many times in a row it came
+        self._loop_n = 0
+        self.loop_dropped = 0
+        self.looping = False  # the model is stuck repeating one word: the caller stops the stream
+
+    def _repeat(self, raw: str) -> bool:
+        """Whether `raw` repeats the previous word too often to show ("wasn't wasn't wasn't …").
+        A Latin word in a Korean answer may not repeat at all; anything else may double
+        ("정말 정말") but not triple. LOOP_ABORT repeats in a row mark the stream as looping."""
+        key = re.sub(r"[^0-9A-Za-z가-힣']", "", raw).lower()
+        if not key:
+            return False
+        if key == self._loop_key:
+            self._loop_n += 1
+        else:
+            self._loop_key, self._loop_n = key, 1
+        if self._loop_n >= LOOP_ABORT:
+            self.looping = True
+        limit = 2 if (self.lang == "ko" and re.search(r"[A-Za-z]", key)) else 3
+        if self._loop_n >= limit:
+            self.loop_dropped += 1
+            return True
+        return False
 
     @property
     def verbatim_cut(self) -> bool:
@@ -390,6 +417,9 @@ class ScriptGuard:
                 if part and out and out[-1] == "" and " " in part and "\n" not in part:
                     continue  # word was dropped: do not leave a double space
                 out.append(part)
+                continue
+            if self._repeat(part):
+                out.append("")
                 continue
             word = await self._clean_word(part) if FOREIGN_RE.search(part) else part
             if self.lang == "ko":

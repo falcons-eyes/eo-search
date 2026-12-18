@@ -350,3 +350,21 @@ def test_guard_drops_lone_english_adverb_after_korean():
         assert out == "".join(words) and g.latin_stripped == 0, words
     en, _ = run_guard(["We ", "eventually ", "shipped."], lang="en")
     assert en == "We eventually shipped."
+
+
+def test_guard_cuts_repetition_loops():
+    """Demo (mike-krieger): the model got stuck on "wasn't" (3 times, then 1,138 times). Latin
+    repeats in a Korean answer are dropped, Korean words may double but not triple, and a long
+    run marks the stream as looping so the caller stops the model."""
+
+    async def repair(word, ctx):
+        return "아니었어요" if word.startswith("wasn") else None
+
+    pieces = ["네이티브 ", "경험이 ", "wasn't "] + ["wasn't "] * 10 + ["그래서 ", "만들었어요."]
+    out, g = run_guard(pieces, repair=repair, lang="ko")
+    assert out.count("아니었어요") == 1 and "wasn" not in out, out
+    assert g.looping and g.loop_dropped >= 10
+    out, g = run_guard(["정말 ", "정말 ", "정말 ", "좋아요."], lang="ko")
+    assert out == "정말 정말 좋아요." and not g.looping
+    out, g = run_guard(["It ", "was ", "very ", "very ", "good."], lang="en")
+    assert out == "It was very very good." and not g.looping

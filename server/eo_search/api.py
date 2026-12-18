@@ -1445,6 +1445,8 @@ def create_app(
                                     first = time.monotonic() - t0
                                 parts.append(out)
                                 yield _sse("token", {"t": out})
+                            if sg.looping:  # stuck repeating one word: stop the model here
+                                break
                     out = await sg.flush()
                     if out:
                         parts.append(out)
@@ -1455,7 +1457,8 @@ def create_app(
                 stage = "verify"
                 draft = AnswerDraft(q=q, search_q=search_q, lang=lang, answer=answer, hits=hits, sources=sources,
                                     history=history, verbatim_cut=sg.verbatim_cut,
-                                    persist=bool(answer) and not sg.verbatim_cut, persona=profile)
+                                    persist=bool(answer) and not sg.verbatim_cut and not sg.looping,
+                                    persona=profile)
                 checks = None
                 if persona is not None:
                     draft.flags["persona"] = pid
@@ -1503,10 +1506,10 @@ def create_app(
                 log.info(
                     "ask rid=%s k=%d sources=%d history=%d legacy=%s rewritten=%s expanded=%s turn=%d "
                     "first_token=%.2fs total=%.2fs guard=%d/%d/%d bad_cite=%d latin=%d/%d repairs=%d "
-                    "verbatim_cut=%s persist=%s degraded=%s followups=%d flags=%s",
+                    "verbatim_cut=%s loop=%d persist=%s degraded=%s followups=%d flags=%s",
                     rid, plan.k, len(sources), len(history), legacy, rewritten, bool(expansion), turn,
                     first or -1, took / 1000, sg.detected, sg.repaired, sg.stripped, sg.bad_citations,
-                    sg.latin_detected, sg.latin_repaired, sg.repair_calls, sg.verbatim_cut, draft.persist,
+                    sg.latin_detected, sg.latin_repaired, sg.repair_calls, sg.verbatim_cut, sg.loop_dropped, draft.persist,
                     degraded or not expansion_ran, len(followups),
                     ",".join(f"{k}={v}" for k, v in draft.flags.items()) or "-",
                 )
