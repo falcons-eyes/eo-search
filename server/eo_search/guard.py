@@ -265,6 +265,7 @@ class ScriptGuard:
         self._loop_n = 0
         self.loop_dropped = 0
         self.looping = False  # the model is stuck repeating one word: the caller stops the stream
+        self._emit_key = ""
 
     def _repeat(self, raw: str) -> bool:
         """Whether `raw` repeats the previous word too often to show ("wasn't wasn't wasn't …").
@@ -279,11 +280,27 @@ class ScriptGuard:
             self._loop_key, self._loop_n = key, 1
         if self._loop_n >= LOOP_ABORT:
             self.looping = True
-        limit = 2 if (self.lang == "ko" and re.search(r"[A-Za-z]", key)) else 3
+        # Korean: a Latin word or a word of 3+ syllables may not repeat ("아니었어요 아니었어요");
+        # short words may double for emphasis ("정말 정말"). Other languages: no triples.
+        limit = 2 if (self.lang == "ko" and (re.search(r"[A-Za-z]", key) or len(key) >= 3)) else 3
         if self._loop_n >= limit:
             self.loop_dropped += 1
             return True
         return False
+
+    def _emitted_repeat(self, word: str) -> bool:
+        key = re.sub(r"[^0-9A-Za-z가-힣']", "", word).lower()
+        if not key:
+            return False
+        same = key == self._emit_key and len(key) >= 3
+        self._emit_key = key
+        if same:
+            self.loop_dropped += 1
+        return same
+
+    def abort(self) -> None:
+        """Stop after a loop: whatever is still buffered (often half a repeated word) is dropped."""
+        self.buf = ""
 
     @property
     def verbatim_cut(self) -> bool:
@@ -439,6 +456,9 @@ class ScriptGuard:
             if self.lang == "ko":
                 self._paren = max(0, self._paren + word.count("(") + word.count("（")
                                   - word.count(")") - word.count("）"))
+            if self.lang == "ko" and word and self._emitted_repeat(word):
+                out.append("")  # a repair produced the word just shown ("wasn't" -> "아니었어요")
+                continue
             out.append(self._keep(self._fix_citations(word)))
             if word:
                 self._prev = word

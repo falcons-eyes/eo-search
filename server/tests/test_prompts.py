@@ -366,5 +366,16 @@ def test_guard_cuts_repetition_loops():
     assert g.looping and g.loop_dropped >= 10
     out, g = run_guard(["정말 ", "정말 ", "정말 ", "좋아요."], lang="ko")
     assert out == "정말 정말 좋아요." and not g.looping
+    # the model's own Korean word, then the same word again from a repair: shown once
+    pieces = ["경험이 ", "아니었어요 ", "아니었어요 ", "wasn't ", "wasn't "]
+    out, g = run_guard(pieces, repair=repair, lang="ko")
+    assert out.split() == ["경험이", "아니었어요"], out
+    g2 = ScriptGuard(lang="ko")
+
+    async def cut():
+        await g2.feed("좋은 wasn")
+        g2.abort()
+        return await g2.flush()
+    assert asyncio.run(cut()) == ""
     out, g = run_guard(["It ", "was ", "very ", "very ", "good."], lang="en")
     assert out == "It was very very good." and not g.looping

@@ -1446,6 +1446,7 @@ def create_app(
                                 parts.append(out)
                                 yield _sse("token", {"t": out})
                             if sg.looping:  # stuck repeating one word: stop the model here
+                                sg.abort()
                                 break
                     out = await sg.flush()
                     if out:
