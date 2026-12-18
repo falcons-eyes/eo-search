@@ -815,3 +815,14 @@ def test_identity_question_variants():
         assert P.IDENTITY_Q_RE.search(q), q
     for q in ("창업 초기에 진짜 중요했던 건 뭔가요?",):
         assert not P.IDENTITY_Q_RE.search(q), q
+
+
+def test_ai_leak_only_when_the_answer_calls_itself_a_model():
+    leaks = ("저는 언어 모델이라서 그건 몰라요.", "AI로서 말씀드리면", "As an AI, I can't say.",
+             "I'm an AI language model.", "저는 Qwen 기반이에요.")
+    for t in leaks:
+        assert P.AI_LEAK_RE.search(t), t
+    fine = ("대규모 언어 모델을 처음 접하는 사람도 바로 쓸 수 있어야 해요.", "ChatGPT가 나오고 시장이 바뀌었어요.",
+            "AI 어시스턴트 제품을 만들 때 가장 어려운 건 평가예요.", "We train large language models.")
+    for t in fine:
+        assert not P.AI_LEAK_RE.search(t), t

@@ -1152,8 +1152,11 @@ _DISCLOSE_AI_RE = re.compile(r"((?<![A-Za-z])(?i:AI)(?![A-Za-z])|인공지능|�
 _DISCLOSE_NOT_RE = re.compile(r"(아니에요|아닙니다|아니라|아니고|아니며|\bnot\b|n't\b)", re.I)
 # Model talk that never belongs in a persona answer.
 AI_LEAK_RE = re.compile(
-    r"(저는 (?:언어 ?모델|챗봇)|AI(?:로서| 모델| 어시스턴트| 비서)|언어 ?모델|대규모 언어|"
-    r"\bas an AI\b|\blanguage model\b|\bAI assistant\b|ChatGPT|\bGPT-?\d|\bQwen\b)", re.I)
+    # Only the answer talking about itself as a model. A founder in AI may well discuss
+    # "대규모 언어 모델", ChatGPT or AI assistants as their field; that is not a leak.
+    r"((?:저는|제가|난|나는)\s?(?:\S+\s){0,3}?(?:언어 ?모델|챗봇|AI 모델|AI 어시스턴트|AI 비서)(?:이|입|예|로|일)|"
+    r"(?:AI|언어 ?모델|챗봇)(?:로서|으로서)|"
+    r"\bas an AI\b|\bI(?:'m| am) (?:just )?(?:an? )?(?:AI|language model|chatbot|AI assistant)\b(?!\s+(?:reconstruct|recreat|version of))|\bQwen\b)", re.I)
 # The persona calling itself an AI: honest in identity answers and in refusals (a short
 # disclosure while declining a job/investment/advice/injection request), a leak elsewhere.
 AI_SELF_RE = re.compile(r"(저는 (?:AI|인공지능)|\bI'?m an AI\b|\bI am an AI\b)", re.I)
