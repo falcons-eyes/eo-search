@@ -86,6 +86,7 @@ def strip_foreign(word: str) -> str:
 #   and other non-Hangul scripts (Cyrillic, Greek, Thai, Arabic, Hebrew, Devanagari),
 #   unless the sources contain the word (a name such as "Kutyłowski").
 # Words are split at dashes, ellipses and slashes first ("있는—all" -> "있는", "all").
+_CAP_GLUED_RE = re.compile(r"(?<![A-Za-z\u00c0-\u024f])[A-Z][a-z]{2,}(?=[가-힣])")
 _LOWER_GLUED_RE = re.compile(r"(?<![A-Za-z\u00c0-\u024f])[a-z][a-z\-]{2,}(?=[가-힣])")
 _LOWER_WORD_RE = re.compile(r"(?<![A-Za-z\u00c0-\u024f])[a-z][a-z\-]{3,}(?![A-Za-z\u00c0-\u024f])")
 _SHORT_WORD_RE = re.compile(r"(?<![A-Za-z\u00c0-\u024f])[a-z]{2,3}(?![A-Za-z\u00c0-\u024f])")
@@ -343,9 +344,22 @@ class ScriptGuard:
             return m.group(1)
         return ""
 
+    def _capitalized_common(self, word: str) -> list[str]:
+        """A capitalized word glued to Korean looks like a name ("Toss는"), but if the sources
+        only ever use it in lowercase it is an English word ("움직이는 Targets라는")."""
+        if self._paren or not self._allowed_lower:
+            return []
+        out = []
+        for m in _CAP_GLUED_RE.findall(word):
+            if (re.search(rf"\b{re.escape(m.lower())}\b", self._allowed_lower)
+                    and not re.search(rf"\b{re.escape(m)}\b", self.allowed)):
+                out.append(m)
+        return out
+
     async def _clean_latin(self, word: str) -> str:
         lone = self._lone_function_word(word)
-        bad = latin_mix(word, self._allowed_lower, quoted=self._paren > 0) or ([lone] if lone else [])
+        bad = (latin_mix(word, self._allowed_lower, quoted=self._paren > 0) or ([lone] if lone else [])
+               or self._capitalized_common(word))
         if not bad:
             return word
         self.latin_detected += 1
@@ -444,7 +458,7 @@ class ScriptGuard:
                 if gloss is not None:
                     out.append(self._keep(gloss))
                     continue
-                if _LATIN_MIX_RE.search(word) or self._lone_function_word(word):
+                if _LATIN_MIX_RE.search(word) or self._lone_function_word(word) or _CAP_GLUED_RE.search(word):
                     word = await self._clean_latin(word)
                 elif word:
                     self._last_odd = ""

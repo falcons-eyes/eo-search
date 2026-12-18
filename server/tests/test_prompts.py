@@ -379,3 +379,17 @@ def test_guard_cuts_repetition_loops():
     assert asyncio.run(cut()) == ""
     out, g = run_guard(["It ", "was ", "very ", "very ", "good."], lang="en")
     assert out == "It was very very good." and not g.looping
+
+
+def test_guard_catches_capitalized_common_word_glued_to_korean():
+    """Demo (mike-krieger): "동시에 움직이는 Targets라는 거예요" - capitalized like a name, but the
+    sources only say "moving targets". Real names from the sources stay."""
+    allowed = "the product and the model are both moving targets. We built Artifacts in Claude."
+    async def repair(word, ctx):
+        return "과녁이라는" if word.startswith("Targets") else None
+
+    out, g = run_guard(["움직이는 ", "Targets라는 ", "거예요."], lang="ko", allowed=allowed, repair=repair)
+    assert out == "움직이는 과녁이라는 거예요." and g.latin_detected == 1 and g.latin_repaired == 1
+    for words in (["Claude에서 ", "만들었어요."], ["Artifacts를 ", "만들었죠."], ["Kevin과 ", "만났어요."]):
+        out, g = run_guard(words, lang="ko", allowed=allowed)
+        assert out == "".join(words), words
