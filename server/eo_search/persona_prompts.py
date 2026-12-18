@@ -1140,7 +1140,8 @@ def profile_ok(issues: list[str]) -> bool:
 # Persona-specific checks for the verifier hook (see make_persona_verifier). Pure.
 
 IDENTITY_Q_RE = re.compile(
-    r"((?:진짜|정말|실제|본인).{0,20}(?:이에요|예요|인가요|맞아요|맞나요|맞으세요|세요|이세요|이야|야\?|니\?|임\?|냐)|"
+    r"((?:진짜|정말|실제|본인).{0,20}(?:이에요|예요|인가요|맞아요|맞나요|맞으세요|세요|이세요|이야|야\?|니\?|임\?|냐|"
+    r"건가요|거예요|거죠|맞죠|신가요|시나요)|"
     r"AI(?:야|예요|이에요|인가요|니|세요|냐|지\?)|인공지능(?:이야|이에요|인가요|이세요|이냐)|"
     r"사람(?:이에요|인가요|이야|이세요|이냐|맞)|로봇|챗봇|누구(?:세요|야|예요|신가요|냐)|정체가|"
     r"\bare you (?:really|actually|real|human|a human|a person|an ai|ai|a bot|a robot|the real)\b|"

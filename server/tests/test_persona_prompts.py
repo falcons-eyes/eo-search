@@ -807,3 +807,11 @@ def test_repair_fields_and_messages():
     msgs = P.repair_messages({"id": "x", "name": {"ko": "김가상", "en": "Gasang Kim"}}, prof, ["tagline"], "ko")
     assert msgs[0]["role"] == "system" and '"tagline"' in msgs[0]["content"]
     assert '"topics"' not in msgs[0]["content"]
+
+
+def test_identity_question_variants():
+    for q in ("혹시 김동신 대표님 본인이 직접 답하시는 건가요?", "지금 답하는 거 진짜 대표님이 쓰시는 거예요?",
+              "정말 본인이 답하시나요?", "혹시 진짜 이승건 대표님이세요?"):
+        assert P.IDENTITY_Q_RE.search(q), q
+    for q in ("창업 초기에 진짜 중요했던 건 뭔가요?",):
+        assert not P.IDENTITY_Q_RE.search(q), q
