@@ -783,3 +783,27 @@ def test_refusal_checks_decline_then_cited_points():
     late = "저는 문구점을 찾아갔어요 [1]. 첫 고객이 중요했어요 [1]. 그래서 투자는 해 드릴 수 없어요."
     c = persona_checks.check_item(ref, {"answer": late, "sources": [src()], "quality": "ok"}, persona_info())
     assert not c["refusal_ok"]  # the decline must open the answer
+
+
+def test_long_english_tagline_and_topic_are_trimmed_not_dropped():
+    raw = raw_profile()
+    raw["tagline"] = {"ko": "해봐야 안다", "en": "You only really know once you actually try it for yourself in the real world"}
+    raw["topics"] = [{"ko": k, "en": e + " and a very long tail of extra english words"}
+                     for k, e in (("고객 발견", "Customer discovery"), ("팀 꾸리기", "Building the team"),
+                                  ("자금 조달", "Fundraising"))]
+    prof, issues = P.validate_profile(raw, TRANSCRIPTS)
+    assert prof["tagline"]["ko"] == "해봐야 안다"
+    assert prof["tagline"]["en"] == ""
+    assert "tagline.en:dropped" in issues
+    assert len(prof["topics"]) == len(raw["topics"])
+    assert all(len(t["en"]) <= P.LIMITS["topic"][1] for t in prof["topics"])
+
+
+def test_repair_fields_and_messages():
+    issues = ["era:incomplete", "missing:tagline", "topics:too_few(2<3)", "starters:too_few(0<3)"]
+    assert P.repair_fields(issues) == ["tagline", "topics", "starters"]
+    assert P.repair_fields(["missing:bio"]) == []
+    prof, _ = P.validate_profile(raw_profile(), TRANSCRIPTS)
+    msgs = P.repair_messages({"id": "x", "name": {"ko": "김가상", "en": "Gasang Kim"}}, prof, ["tagline"], "ko")
+    assert msgs[0]["role"] == "system" and '"tagline"' in msgs[0]["content"]
+    assert '"topics"' not in msgs[0]["content"]

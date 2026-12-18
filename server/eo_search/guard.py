@@ -95,6 +95,16 @@ ENGLISH_FUNCTION = SHORT_ENGLISH | frozenset(
     "then than when what where while because really still again each every both whether being been have "
     "will would could should might must your yours what's it's that's".split())
 _LONE_WORD_RE = re.compile(r"^[\"'‘“(]?([a-z][a-z']*)[\"'’”)]?[.,!?:;]?$")
+# Sentence adverbs and connectors that slip into Korean text from English sources
+# ("…집중했더니, Eventually 인스타그램이 된 거예요"). Matched case-insensitively as a lone word
+# after Korean text; the sources' own wording never exempts these (they are not names).
+ENGLISH_ADVERBS = frozenset(
+    "eventually actually basically honestly obviously finally ultimately literally especially "
+    "probably definitely certainly clearly apparently essentially fundamentally initially "
+    "originally suddenly quickly slowly simply exactly totally completely absolutely seriously "
+    "anyway however therefore meanwhile otherwise instead also so but and or then now later "
+    "sometimes often usually always never again already still yet maybe perhaps".split())
+_LONE_ANY_RE = re.compile(r"^[\"'‘“(]?([A-Za-z][a-z']*)[\"'’”)]?[.,!?:;]?$")
 _HANGUL_TAIL_RE = re.compile(r"[가-힣][^\s가-힣A-Za-z0-9]*$")
 _AFTER_HANGUL_RE = re.compile(r"(?<=[가-힣])[A-Za-z]{2,}")
 _DIA = "\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u1e00-\u1eff\u0300-\u036f"
@@ -279,8 +289,13 @@ class ScriptGuard:
     def _lone_function_word(self, word: str) -> str:
         """The function word if `word` is a lone lowercase English function word right after
         Korean text, outside parentheses ("저는 such 요청에는" -> "such"); else ""."""
+        if self._paren or not _HANGUL_TAIL_RE.search(self._prev):
+            return ""
         m = _LONE_WORD_RE.match(word)
-        if m and m.group(1) in ENGLISH_FUNCTION and self._paren == 0 and _HANGUL_TAIL_RE.search(self._prev):
+        if m and m.group(1) in ENGLISH_FUNCTION:
+            return m.group(1)
+        m = _LONE_ANY_RE.match(word)
+        if m and m.group(1).lower() in ENGLISH_ADVERBS and not word.lstrip().startswith(("(", "（")):
             return m.group(1)
         return ""
 

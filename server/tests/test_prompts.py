@@ -336,3 +336,17 @@ def test_guard_drops_lone_english_function_word_after_korean():
 
     out, g = run_guard(["저는 ", "such ", "요청에는"], repair=repair, lang="ko")
     assert out == "저는 그런 요청에는" and g.latin_repaired == 1
+
+
+def test_guard_drops_lone_english_adverb_after_korean():
+    """Demo (mike-krieger): "집중했더니, Eventually 인스타그램이 된 거예요" - a sentence adverb copied
+    from the English source; the source containing "eventually" must not exempt it."""
+    words = ["핵심에 ", "집중했더니, ", "Eventually ", "인스타그램이 ", "된 ", "거예요."]
+    out, g = run_guard(words, lang="ko", allowed="and eventually that became instagram")
+    assert out == "핵심에 집중했더니, 인스타그램이 된 거예요." and g.latin_stripped == 1
+    for words in (["Emmett가 ", "Justin ", "TV를 ", "만들었어요."], ["그다음 ", "Instagram을 ", "만들었어요."],
+                  ["이건 ", "(eventually) ", "그렇게 ", "돼요."]):
+        out, g = run_guard(words, lang="ko")
+        assert out == "".join(words) and g.latin_stripped == 0, words
+    en, _ = run_guard(["We ", "eventually ", "shipped."], lang="en")
+    assert en == "We eventually shipped."

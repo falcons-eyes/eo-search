@@ -45,6 +45,7 @@ WINDOW_CHARS = 6000
 MAX_WINDOWS = 24          # per person; long careers are sampled evenly
 EXTRACT_MAX_TOKENS = 1500
 REDUCE_MAX_TOKENS = 6500
+REPAIR_MAX_TOKENS = 1200
 # How long one call keeps waiting through an LLM outage (LLMUnavailable) before giving up.
 OUTAGE_MAX_WAIT = float(os.environ.get("PERSONA_BUILD_OUTAGE_WAIT", "1800"))
 CALL_TIMEOUT = 180.0
@@ -281,7 +282,7 @@ class Builder:
         if not notes or failed > MAX_FAILED_SHARE * len(windows) or len(notes) < min(MIN_GOOD_WINDOWS, len(windows)):
             log(f"{pid}: too many failed windows; profile not written, retry later")
             return "failed"
-        profile, issues = None, []
+        profile, issues, raw = None, [], {}
         ok = getattr(self.pp, "profile_ok", lambda issues: True)
         for attempt in range(2):  # one retry when the reduced profile misses the minimum
             try:
@@ -291,6 +292,7 @@ class Builder:
                     raise ValueError("empty profile")
                 # Only main-guest videos: the API answers from those alone, so the profile may
                 # cite nothing else (non-main videos often have the person barely speaking).
+                raw = parsed
                 profile, issues = self.pp.validate_profile(parsed, {v: transcripts[v] for v in main})
             except (LLMError, ValueError) as e:
                 log(f"{pid}: reduce failed ({type(e).__name__}), attempt {attempt + 1}")
@@ -299,6 +301,20 @@ class Builder:
             if ok(issues):
                 break
             log(f"{pid}: profile below minimum ({len(issues)} issues: {', '.join(issues)[:300]}), attempt {attempt + 1}")
+        fields = (self.pp.repair_fields(issues) if profile is not None and not ok(issues)
+                  and hasattr(self.pp, "repair_messages") else [])
+        if fields:
+            # Only short fields are missing (tagline/topics/starters): fill them in one small call
+            # from the profile itself instead of discarding the whole profile.
+            try:
+                text = await self.call(self.pp.repair_messages(person, profile, fields, lang), REPAIR_MAX_TOKENS)
+                fix = self.pp.parse_profile(text)
+                if isinstance(fix, dict) and fix:
+                    merged = {**raw, **{k: fix[k] for k in fields if k in fix}}
+                    profile, issues = self.pp.validate_profile(merged, {v: transcripts[v] for v in main})
+                    log(f"{pid}: repaired {','.join(fields)}: {'ok' if ok(issues) else 'still below minimum'}")
+            except (LLMError, ValueError) as e:
+                log(f"{pid}: repair failed ({type(e).__name__})")
         if profile is None or not ok(issues):
             return "failed"
         dates = sorted(d for d in (v.get("date") for v in videos if v["main"]) if d)

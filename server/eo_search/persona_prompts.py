@@ -964,7 +964,13 @@ def validate_profile(profile: dict, transcripts: dict) -> tuple[dict, list[str]]
         issues.append("era:incomplete")
 
     out["bio"] = _bi_clean(p.get("bio"), issues, "bio", LIMITS["bio"], mode="trim") or {"ko": "", "en": ""}
-    tag = _bi_clean(p.get("tagline"), issues, "tagline", LIMITS["tagline"])
+    tag_in = p.get("tagline")
+    if isinstance(tag_in, dict) and len(" ".join(str(tag_in.get("en") or "").split())) > LIMITS["tagline"][1]:
+        # An overlong English side alone should not cost the (fitting) Korean tagline.
+        # A clipped tagline ("…") reads as a list; the English side falls back to Korean instead.
+        issues.append("tagline.en:dropped")
+        tag_in = {**tag_in, "en": ""}
+    tag = _bi_clean(tag_in, issues, "tagline", LIMITS["tagline"])
     if tag and (is_topic_list(tag["ko"]) or is_topic_list(tag["en"])):
         issues.append("tagline:topic_list")
         tag = None
@@ -1045,6 +1051,9 @@ def validate_profile(profile: dict, transcripts: dict) -> tuple[dict, list[str]]
 
     topics = []
     for i, t in enumerate(p.get("topics") or []):
+        if isinstance(t, dict) and len(" ".join(str(t.get("en") or "").split())) > LIMITS["topic"][1]:
+            issues.append(f"topics[{i}].en:trimmed")
+            t = {**t, "en": _clip(t.get("en"), LIMITS["topic"][1] - 1)}
         v = _bi_clean(t, issues, f"topics[{i}]", LIMITS["topic"])
         if v and v not in topics:
             topics.append(v)
@@ -1075,6 +1084,49 @@ def validate_profile(profile: dict, transcripts: dict) -> tuple[dict, list[str]]
     if key_missing := [k for k in ("bio", "tagline") if not out[k]["ko"]]:
         issues.append("missing:" + ",".join(key_missing))
     return out, issues
+
+
+REPAIR_FIELDS = ("tagline", "topics", "starters")
+
+
+def repair_fields(issues: list[str]) -> list[str]:
+    """Which of REPAIR_FIELDS a below-minimum profile still lacks (for repair_messages)."""
+    out = []
+    if any(i.startswith("missing:") and "tagline" in i for i in issues):
+        out.append("tagline")
+    if any(i.startswith("topics:too_few") for i in issues):
+        out.append("topics")
+    if any(i.startswith("starters:too_few") for i in issues):
+        out.append("starters")
+    return out
+
+
+def repair_messages(person: dict, profile: dict, fields: list[str], lang: str) -> list[dict]:
+    """A small follow-up call that writes only the missing short fields of an otherwise
+    valid profile, from its own beliefs/stories (no new facts)."""
+    L = _lang2(lang)
+    name = persona_name(person, L)
+    ctx = {
+        "bio": profile.get("bio"), "beliefs": [b.get("text") for b in profile.get("beliefs") or []],
+        "stories": [s.get("title") for s in profile.get("stories") or []],
+        "topics": profile.get("topics") or [],
+    }
+    want = []
+    if "tagline" in fields:
+        want.append('"tagline": {"ko": "...", "en": "..."}  // ONE idea ' + name + ' stands for, in their spirit; '
+                    'ko at most 40 characters, en at most 60; not a list of topics (no commas, no "그리고")')
+    if "topics" in fields:
+        want.append('"topics": [{"ko": "...", "en": "..."}, ...]  // 4 to 6 short labels of what ' + name
+                    + ' talks about; ko at most 24 characters, en at most 48')
+    if "starters" in fields:
+        want.append('"starters": {"ko": ["..."], "en": ["..."]}  // 3 or 4 questions a visitor could ask ' + name
+                    + ' that these interviews can answer; ko at most 60 characters, en at most 120')
+    system = ("You complete a persona profile for an AI that answers in the voice of a real founder, using only "
+              "the profile below (no new facts, names or numbers). Korean fields in natural, correctly spelled "
+              "Korean (no other scripts except names); English fields in plain English. Return ONLY one JSON "
+              "object with exactly these keys:\n" + "\n".join(want))
+    user = f"Person: {name}\nProfile:\n" + json.dumps(ctx, ensure_ascii=False)[:6000]
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
 def profile_ok(issues: list[str]) -> bool:
