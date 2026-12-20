@@ -37,7 +37,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp
-    mem_limit: 4g
+    mem_limit: 2g   # 임베딩을 원격 서비스(EMBED_URL)로 돌리면 앱만 약 0.7GB. CPU 로컬 임베딩이면 4g
     pids_limit: 512
     ulimits:
       nofile:
