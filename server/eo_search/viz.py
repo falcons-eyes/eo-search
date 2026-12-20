@@ -4,6 +4,10 @@ Trends: for each curated keyword, how many videos published in each half-year me
 counted straight from the transcripts (no LLM). A visitor can open the moments behind
 any point; each is a ~300-char snippet, like search results.
 
+Heat: for a query and a few videos, how close every part of each video is to the query
+(dense similarity on an absolute, corpus-wide scale, plus full-text hits), so a result
+can show where in a long interview to look.
+
 Map: 2-D positions of the people in "CEO와 대화", computed offline by viz_build.py from
 the index's own chunk embeddings and written to {persona_dir}/map.json. This module only
 reads and validates that file and joins it with the live persona registry.
@@ -18,7 +22,9 @@ import os
 import re
 from dataclasses import dataclass, field
 
-from .index import CHANNEL_CODES, make_snippet
+import numpy as np
+
+from .index import CHANNEL_CODES, Filters, make_snippet
 
 log = logging.getLogger("eo_search.viz")
 
@@ -349,3 +355,269 @@ class PeopleMap:
                              "x": round(sum(x for x, _ in m) / len(m), 4),
                              "y": round(sum(y for _, y in m) / len(m), 4)})
         return {"built_at": self.built_at, "points": pts, "clusters": clusters}
+
+
+# ---------------------------------------------------------------------------- heat
+
+MAX_HEAT_VIDEOS = 12
+LEX_BONUS = 0.15   # a full-text hit nudges a chunk up; it does not flatten the scale
+LEX_ONLY = 0.5     # without the dense model a hit is all there is
+
+
+def heat(index, q: str, video_ids: list[str]) -> dict:
+    """{"dense": bool, "videos": {id: {"duration", "segs": [[start, end, score, chunk_id], ...]}}}.
+
+    score is 0..1 on one scale for every video: the query's similarity to a chunk relative to
+    its similarity to the whole archive (median -> 0, top 0.5% -> 1), so a pale video really
+    is far from the question. A full-text hit adds LEX_BONUS. Without the dense model the
+    score is LEX_ONLY for a full-text hit and 0 otherwise."""
+    sims, lo, hi = None, 0.0, 1.0
+    if index.embedder is not None:
+        def dense() -> list[int]:
+            nonlocal sims
+            qv = index.query_vector(q)
+            sims = index.emb @ qv
+            return []
+        _, ok = index._dense_safe(dense)
+        if ok and sims is not None and len(sims):
+            lo, hi = float(np.percentile(sims, 50)), float(np.percentile(sims, 99.5))
+            if hi - lo < 1e-6:
+                sims = None
+        else:
+            sims = None
+    out: dict[str, dict] = {}
+    for vid in video_ids:
+        ids = index.video_chunks.get(vid)
+        if ids is None or not len(ids):
+            continue
+        a, b = int(ids.min()), int(ids.max())
+        idset = {int(i) for i in ids}
+        lex = {i for i in index.lexical(q, Filters(), 200, rowid_range=(a, b)) if i in idset}
+        segs = []
+        for i in ids:
+            i = int(i)
+            d = 0.0 if sims is None else min(1.0, max(0.0, (float(sims[i]) - lo) / (hi - lo)))
+            if sims is None:
+                sc = LEX_ONLY if i in lex else 0.0
+            else:
+                sc = min(1.0, d + (LEX_BONUS if i in lex else 0.0))
+            segs.append([round(float(index.starts[i]), 1), round(float(index.ends[i]), 1), round(sc, 2),
+                         index.chunk_ids[i]])
+        v = index.videos.get(vid) or {}
+        dur = float(v.get("duration") or 0) or (segs[-1][1] if segs else 0.0)
+        out[vid] = {"duration": round(dur, 1), "segs": segs}
+    return {"dense": sims is not None, "videos": out}
+
+
+# ---------------------------------------------------------------------------- insights
+# Debates, journeys and the company network, read from {persona_dir}/insights.json. That
+# file is written offline by insights_build.py (one LLM pass per person over the profile
+# the "CEO와 대화" pages already show). Every stance and dated story points at a profile
+# item that has a playable scene; every company was named in the person's own bio or
+# stories. This module only validates the file and joins it with live personas.
+
+@dataclass(frozen=True)
+class Axis:
+    id: str
+    left: tuple[str, str]   # (ko, en)
+    right: tuple[str, str]
+    hint: str               # what counts, for the extractor (English)
+
+
+AXES: tuple[Axis, ...] = (
+    Axis("funding", ("투자를 받아 키운다", "Raise and scale"), ("투자 없이 버틴다", "Bootstrap"),
+         "raising outside money to grow fast vs growing on revenue / staying lean without investors"),
+    Axis("speed", ("빨리 내고 고친다", "Ship fast"), ("제대로 만들고 낸다", "Get it right first"),
+         "launching quickly and iterating vs polishing / perfecting before launch"),
+    Axis("market", ("국내에서 먼저 이긴다", "Win at home first"), ("처음부터 해외로", "Global from day one"),
+         "proving the home (Korean) market first vs targeting global / US from the start"),
+    Axis("focus", ("한 가지에 집중", "One thing only"), ("여러 갈래로 넓힌다", "Expand and diversify"),
+         "doing one product/market deeply vs expanding into many lines / pivots as options"),
+    Axis("decide", ("데이터와 숫자로", "Data first"), ("직관과 확신으로", "Gut and conviction"),
+         "deciding by metrics/experiments vs by intuition, vision, conviction"),
+    Axis("profit", ("성장이 먼저", "Growth first"), ("수익이 먼저", "Profit first"),
+         "growing users/revenue fast even while losing money vs being profitable / cash-flow positive early"),
+    Axis("work", ("몰입해서 갈아 넣는다", "All-in intensity"), ("지속 가능하게 오래", "Sustainable pace"),
+         "extreme hours/total commitment vs rest, balance, mental health, long-term pace"),
+    Axis("solo", ("혼자서라도 시작", "Start alone if needed"), ("공동창업이 기본", "Co-founders are a must"),
+         "solo founding is fine vs strong belief in co-founders / founding teams"),
+)
+AXES_BY_ID = {a.id: a for a in AXES}
+
+STAGES: tuple[tuple[str, str, str], ...] = (
+    ("before", "창업 전", "Before founding"),
+    ("founding", "창업", "Founding"),
+    ("pivot", "피벗", "Pivot"),
+    ("crisis", "위기", "Crisis"),
+    ("funding", "투자 유치", "Funding"),
+    ("growth", "성장", "Growth"),
+    ("exit", "엑시트·상장", "Exit / IPO"),
+    ("after", "그 다음", "What came next"),
+)
+STAGE_IDS = tuple(s[0] for s in STAGES)
+ORG_RELS = ("founded", "worked", "invested", "studied", "acquired", "backed")
+MAX_INSIGHTS_BYTES = 8 * 1024 * 1024
+YEAR_MIN, YEAR_MAX = 1970, 2030
+
+
+def org_key(name: str) -> str:
+    """Fold an organization name for joining: case, spaces, legal suffixes."""
+    s = name.casefold()
+    s = re.sub(r"\(주\)|주식회사|㈜|\b(inc|corp|co|ltd|llc|corporation|company)\b\.?", " ", s)
+    s = re.sub(r"[\s\-_.,·'’\"()]+", "", s)
+    return s
+
+
+class Insights:
+    """Validated insights.json joined with the persona registry at request time."""
+
+    def __init__(self, people: dict[str, dict], built_at: str):
+        self.people = people
+        self.built_at = built_at
+
+    @classmethod
+    def load(cls, persona_dir: str | None) -> "Insights | None":
+        if not persona_dir:
+            return None
+        path = os.path.join(persona_dir, "insights.json")
+        try:
+            if os.path.getsize(path) > MAX_INSIGHTS_BYTES:
+                log.warning("insights.json too large; ignored")
+                return None
+            with open(path, encoding="utf-8") as f:
+                raw = json.load(f)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as e:
+            log.warning("insights.json unreadable (%s); ignored", type(e).__name__)
+            return None
+        if not isinstance(raw, dict) or not isinstance(raw.get("people"), dict):
+            log.warning("insights.json malformed; ignored")
+            return None
+        people: dict[str, dict] = {}
+        for pid, rec in raw["people"].items():
+            if not isinstance(pid, str) or not _ID_RE.match(pid) or not isinstance(rec, dict):
+                continue
+            people[pid] = _clean_person(rec)
+        return cls(people, str(raw.get("built_at") or "")[:40])
+
+    # Each payload carries only what its view needs; text comes from the live profile.
+    def _item(self, p, ref: str) -> dict | None:
+        kind, _, n = ref.partition(":")
+        key = {"b": "beliefs", "s": "stories", "q": "quotes"}.get(kind)
+        if key is None or not n.isdigit():
+            return None
+        items = p.profile.get(key) or []
+        i = int(n)
+        if not (0 <= i < len(items)):
+            return None
+        it = items[i]
+        vid = it.get("video_id")
+        if vid not in p.video_set:
+            return None
+        if key == "quotes":
+            text = {"ko": it.get("text") or "", "en": it.get("text") or ""}
+        elif key == "stories":
+            text = dict(it.get("title") or {})
+        else:
+            text = dict(it.get("text") or {})
+        return {"ref": ref, "kind": key[:-1], "text": text, "video_id": vid, "start": float(it.get("start") or 0)}
+
+    @staticmethod
+    def _who(p) -> dict:
+        return {"id": p.id, "name": dict(p.person["name"]), "company": dict(p.person["company"]),
+                "kind": p.person["kind"], "thumb": p.thumb_video_id}
+
+    def debates(self, registry, video_obj) -> dict:
+        axes = []
+        for a in AXES:
+            pts = []
+            for pid, rec in self.people.items():
+                st = rec["stances"].get(a.id)
+                p = registry.get(pid)
+                if st is None or p is None:
+                    continue
+                it = self._item(p, st["ref"])
+                if it is None:
+                    continue
+                v = video_obj(it["video_id"])
+                pts.append({**self._who(p), "pos": st["pos"], "evidence": {**it, "title": v["title"] if v else "",
+                                                                              "channel": v["channel"] if v else ""}})
+            pts.sort(key=lambda x: (x["pos"], x["id"]))
+            axes.append({"id": a.id, "left": {"ko": a.left[0], "en": a.left[1]},
+                         "right": {"ko": a.right[0], "en": a.right[1]}, "people": pts})
+        return {"built_at": self.built_at, "axes": axes}
+
+    def journeys(self, registry, video_obj) -> dict:
+        people = []
+        for pid, rec in self.people.items():
+            p = registry.get(pid)
+            if p is None:
+                continue
+            events = []
+            for ev in rec["stories"]:
+                it = self._item(p, ev["ref"])
+                if it is None:
+                    continue
+                v = video_obj(it["video_id"])
+                events.append({**it, "stage": ev["stage"], "year": ev["year"],
+                               "title": v["title"] if v else "", "channel": v["channel"] if v else ""})
+            if events:
+                people.append({**self._who(p), "events": events})
+        return {"built_at": self.built_at, "stages": [{"id": s[0], "label": {"ko": s[1], "en": s[2]}} for s in STAGES],
+                "people": people}
+
+    def network(self, registry, min_people: int = 2) -> dict:
+        orgs: dict[str, dict] = {}
+        for pid, rec in self.people.items():
+            p = registry.get(pid)
+            if p is None:
+                continue
+            for o in rec["orgs"]:
+                k = org_key(o["en"] or o["ko"])
+                if not k:
+                    continue
+                cur = orgs.setdefault(k, {"id": f"o-{k[:40]}", "name": {"ko": o["ko"], "en": o["en"]}, "links": {}})
+                if not cur["name"]["ko"] and o["ko"]:
+                    cur["name"]["ko"] = o["ko"]
+                if not cur["name"]["en"] and o["en"]:
+                    cur["name"]["en"] = o["en"]
+                cur["links"].setdefault(pid, set()).add(o["rel"])
+        hubs = [o for o in orgs.values() if len(o["links"]) >= min_people]
+        hubs.sort(key=lambda o: (-len(o["links"]), o["id"]))
+        people_ids = sorted({pid for o in hubs for pid in o["links"]})
+        return {
+            "built_at": self.built_at,
+            "orgs": [{"id": o["id"], "name": o["name"], "n": len(o["links"])} for o in hubs],
+            "people": [self._who(registry.get(pid)) for pid in people_ids],
+            "links": [{"org": o["id"], "person": pid, "rel": sorted(rels)}
+                      for o in hubs for pid, rels in sorted(o["links"].items())],
+        }
+
+
+_ID_RE = re.compile(r"^[a-z0-9-]{2,48}$")
+_REF_RE = re.compile(r"^[bsq]:\d{1,2}$")
+
+
+def _clean_person(rec: dict) -> dict:
+    stances = {}
+    for aid, st in (rec.get("stances") or {}).items() if isinstance(rec.get("stances"), dict) else []:
+        if aid in AXES_BY_ID and isinstance(st, dict) and isinstance(st.get("pos"), int) and -2 <= st["pos"] <= 2 \
+                and isinstance(st.get("ref"), str) and _REF_RE.match(st["ref"]):
+            stances[aid] = {"pos": st["pos"], "ref": st["ref"]}
+    stories = []
+    for ev in rec.get("stories") or []:
+        if not isinstance(ev, dict) or not isinstance(ev.get("ref"), str) or not _REF_RE.match(ev["ref"]) \
+                or not ev["ref"].startswith("s:") or ev.get("stage") not in STAGE_IDS:
+            continue
+        y = ev.get("year")
+        y = y if isinstance(y, int) and YEAR_MIN <= y <= YEAR_MAX else None
+        stories.append({"ref": ev["ref"], "stage": ev["stage"], "year": y})
+    orgs = []
+    for o in rec.get("orgs") or []:
+        if not isinstance(o, dict) or o.get("rel") not in ORG_RELS:
+            continue
+        ko, en = str(o.get("ko") or "")[:40].strip(), str(o.get("en") or "")[:60].strip()
+        if ko or en:
+            orgs.append({"ko": ko, "en": en, "rel": o["rel"]})
+    return {"stances": stances, "stories": stories[:12], "orgs": orgs[:16]}

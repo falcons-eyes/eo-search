@@ -55,7 +55,7 @@ from .personas import SORTS as PERSONA_SORTS
 from .resilience import Busy, SlotGate
 from .store import OWNER_KEY_RE, AnswerCache, AnswerStore, iso, new_answer_id, owner_hash, same_owner
 from .verify import answer_verifier
-from .viz import TERMS_BY_ID, PERIOD_RE, MAX_MOMENTS, PeopleMap, Trends
+from .viz import MAX_HEAT_VIDEOS, MAX_MOMENTS, PERIOD_RE, TERMS_BY_ID, Insights, PeopleMap, Trends, heat
 
 log = logging.getLogger("eo_search")
 access_log = logging.getLogger("eo_search.access")
@@ -538,6 +538,7 @@ def create_app(
     personas: PersonaRegistry | None = None,
     persona_prompts: Any = None,
     people_map: PeopleMap | None = None,
+    insights: Insights | None = None,
 ) -> FastAPI:
     """`verifiers` defaults to [verify.answer_verifier]; pass [] to run none.
     `personas` defaults to the registry in settings.persona_dir (empty if missing);
@@ -609,6 +610,8 @@ def create_app(
             app.state.personas = await run_in_threadpool(load_personas, app.state.index)
         if app.state.people_map is None:
             app.state.people_map = await run_in_threadpool(PeopleMap.load, settings.persona_dir)
+        if app.state.insights is None:
+            app.state.insights = await run_in_threadpool(Insights.load, settings.persona_dir)
         if app.state.store is None and settings.state_dir:
             try:
                 app.state.store = await run_in_threadpool(
@@ -648,6 +651,8 @@ def create_app(
     app.state.persona_prompts = persona_prompts
     app.state.people_map = people_map if people_map is not None else (
         PeopleMap.load(settings.persona_dir) if index is not None else None)
+    app.state.insights = insights if insights is not None else (
+        Insights.load(settings.persona_dir) if index is not None else None)
     app.state.trends = None  # (index, Trends), built on first use
     app.state.cache = AnswerCache(settings.answer_cache_ttl, settings.answer_cache_size)
     app.state.limiter = RateLimiter(settings.rate_max_keys)
@@ -848,7 +853,9 @@ def create_app(
         n_personas = len(personas_reg())
         if n_personas:
             body["personas"] = {"count": n_personas}
-        body["viz"] = {"trends": True, "map": bool(n_personas and app.state.people_map is not None)}
+        has_ins = bool(n_personas and app.state.insights is not None)
+        body["viz"] = {"trends": True, "map": bool(n_personas and app.state.people_map is not None), "heat": True,
+                       "debates": has_ins, "journeys": has_ins, "network": has_ins}
         return body
 
     # ------------------------------------------------------------------ search
@@ -1064,6 +1071,59 @@ def create_app(
         t = TERMS_BY_ID[term]
         return {"term": {"id": t.id, "label": {"ko": t.ko, "en": t.en}}, "period": period,
                 "channel": channel, "total": total, "results": results}
+
+    @app.get("/api/viz/heat")
+    async def viz_heat(request: Request, q: str = "", v: str = ""):
+        q = q.strip()
+        vids = [x for x in v.split(",") if x]
+        if (not (1 <= len(q) <= MAX_Q) or not (1 <= len(vids) <= MAX_HEAT_VIDEOS)
+                or len(set(vids)) != len(vids) or not all(VIDEO_ID_RE.match(x) for x in vids)):
+            raise BadRequest("params")
+        if (r := rate_limited(request, "search", settings.rate_search_per_min)) is not None:
+            return r
+
+        def do() -> dict:
+            return heat(ready_index(), q, vids)
+
+        body, err = await search_work(request, do)
+        if err is not None:
+            return err
+        return {"q": q, **body}
+
+    def insights_or_none() -> Insights | None:
+        ins: Insights | None = app.state.insights
+        return ins if ins is not None and len(personas_reg()) else None
+
+    def video_obj_or_none(vid: str) -> dict | None:
+        idx = ready_index()
+        return idx.video_obj(vid) if vid in idx.videos else None
+
+    @app.get("/api/viz/debates")
+    async def viz_debates(request: Request):
+        if (r := rate_limited(request, "viz", settings.rate_get_per_min)) is not None:
+            return r
+        ins = insights_or_none()
+        if ins is None:
+            return _err("not_found", 404)
+        return await run_in_threadpool(ins.debates, personas_reg(), video_obj_or_none)
+
+    @app.get("/api/viz/journeys")
+    async def viz_journeys(request: Request):
+        if (r := rate_limited(request, "viz", settings.rate_get_per_min)) is not None:
+            return r
+        ins = insights_or_none()
+        if ins is None:
+            return _err("not_found", 404)
+        return await run_in_threadpool(ins.journeys, personas_reg(), video_obj_or_none)
+
+    @app.get("/api/viz/network")
+    async def viz_network(request: Request):
+        if (r := rate_limited(request, "viz", settings.rate_get_per_min)) is not None:
+            return r
+        ins = insights_or_none()
+        if ins is None:
+            return _err("not_found", 404)
+        return await run_in_threadpool(ins.network, personas_reg())
 
     @app.get("/api/viz/map")
     async def viz_map(request: Request):

@@ -108,7 +108,13 @@ def test_trends_api(viz_index_dir, tmp_path):
             assert c.get("/api/viz/trends/covid/moments", params=bad).status_code == 400
         assert c.get("/api/viz/trends/nope/moments", params={"period": "2020-H1"}).status_code == 400
         assert c.get("/api/viz/trends", params={"channel": "x"}).status_code == 400
-        assert c.get("/api/meta").json()["viz"] == {"trends": True, "map": False}
+        assert c.get("/api/meta").json()["viz"] == {"trends": True, "map": False, "heat": True, "debates": False, "journeys": False, "network": False}
+        r = c.get("/api/viz/heat", params={"q": "코로나", "v": "V0000000002,V0000000006"})
+        assert r.status_code == 200 and set(r.json()["videos"]) == {"V0000000002", "V0000000006"}
+        many = ",".join(f"V{i:010d}" for i in range(13))
+        for bad in ({"q": "", "v": "V0000000002"}, {"q": "x", "v": ""}, {"q": "x", "v": many},
+                    {"q": "x", "v": "V0000000002,V0000000002"}, {"q": "x", "v": "bad id!"}):
+            assert c.get("/api/viz/heat", params=bad).status_code == 400
 
 
 def _map_dir(tmp_path, points, clusters):
@@ -166,3 +172,95 @@ def test_needles_are_required_literals():
         t = TERMS_BY_ID[tid]
         assert t.rx.search(text), tid
         assert not t.needles or any(n in text.lower() for n in t.needles), (tid, t.needles)
+
+
+def test_heat_scores_every_chunk_on_one_scale(viz_index_dir):
+    from eo_search.viz import heat
+    idx = SearchIndex(viz_index_dir, FakeEmbedder())
+    covid = "V0000000002"   # 2020-03-01: two chunks, both about the pandemic
+    plain = "V0000000006"   # first filler: "said nothing special here."
+    out = heat(idx, "코로나", [covid, plain, "Vnotthere00"])
+    assert out["dense"] is True and set(out["videos"]) == {covid, plain}
+    segs = out["videos"][covid]["segs"]
+    assert len(segs) == len(idx.video_chunks[covid])
+    assert all(0.0 <= s[2] <= 1.0 and s[0] <= s[1] for s in segs)
+    assert max(s[2] for s in segs) > max(s[2] for s in out["videos"][plain]["segs"])
+    assert all(isinstance(s[3], str) for s in segs)
+
+
+def test_heat_without_dense_uses_full_text_only(viz_index_dir):
+    from eo_search.viz import heat
+    out = heat(SearchIndex(viz_index_dir, None), "코로나", ["V0000000002"])
+    assert out["dense"] is False
+    assert {s[2] for s in out["videos"]["V0000000002"]["segs"]} <= {0.0, 0.5}
+    assert max(s[2] for s in out["videos"]["V0000000002"]["segs"]) == 0.5
+
+
+def _insights_dir(tmp_path, people):
+    d = tmp_path / "personas"
+    shutil.copytree(FIXTURE, d)
+    (d / "insights.json").write_text(json.dumps({"built_at": "2026-12-20T00:00:00Z", "people": people}, ensure_ascii=False))
+    return str(d)
+
+
+def test_insights_debates_journeys_network(index_dir, tmp_path):
+    people = {
+        "gureum-kim": {"stances": {"speed": {"pos": -2, "ref": "b:0"}, "funding": {"pos": 1, "ref": "b:99"},
+                                   "nope": {"pos": 1, "ref": "b:0"}, "focus": {"pos": 7, "ref": "b:0"}},
+                       "stories": [{"ref": "s:0", "stage": "crisis", "year": 2019}, {"ref": "s:0", "stage": "party", "year": 1},
+                                   {"ref": "b:0", "stage": "growth", "year": None}],
+                       "orgs": [{"ko": "구름상회", "en": "Gureum Co.", "rel": "founded"},
+                                {"ko": "가상캐피탈", "en": "Fictional Capital", "rel": "backed"}]},
+        "byeol-park": {"stances": {}, "stories": [], "orgs": [{"ko": "", "en": "fictional capital", "rel": "worked"},
+                                                              {"ko": "별회사", "en": "", "rel": "boss"}]},
+        "hidden-person": {"stances": {}, "stories": [], "orgs": [{"ko": "가상캐피탈", "en": "Fictional Capital", "rel": "worked"}]},
+        "../etc": {"stances": {}, "stories": [], "orgs": []},
+    }
+    d = _insights_dir(tmp_path, people)
+    with make_client(index_dir, tmp_path, persona_dir=d) as c:
+        v = c.get("/api/meta").json()["viz"]
+        assert v["debates"] and v["journeys"] and v["network"]
+        deb = c.get("/api/viz/debates").json()
+        by = {a["id"]: a for a in deb["axes"]}
+        assert [p["id"] for p in by["speed"]["people"]] == ["gureum-kim"]
+        ev = by["speed"]["people"][0]["evidence"]
+        assert ev["video_id"] == "AAAAAAAAAAA" and ev["start"] == 66 and ev["text"]["ko"] == "고객 인터뷰에 답이 있다"
+        assert by["funding"]["people"] == [] and by["focus"]["people"] == []  # bad ref / bad pos dropped
+        assert "nope" not in by
+        jr = c.get("/api/viz/journeys").json()
+        assert [p["id"] for p in jr["people"]] == ["gureum-kim"]
+        assert [(e["stage"], e["year"]) for e in jr["people"][0]["events"]] == [("crisis", 2019)]
+        net = c.get("/api/viz/network").json()
+        assert [o["name"]["en"] for o in net["orgs"]] == ["Fictional Capital"]  # two live people; hidden one ignored
+        assert {p["id"] for p in net["people"]} == {"gureum-kim", "byeol-park"}
+        assert {(l["person"], tuple(l["rel"])) for l in net["links"]} == {("gureum-kim", ("backed",)), ("byeol-park", ("worked",))}
+        assert "voice" not in json.dumps([deb, jr, net])
+
+
+def test_insights_missing_is_404(index_dir, tmp_path):
+    with make_client(index_dir, tmp_path, persona_dir=FIXTURE) as c:
+        for path in ("/api/viz/debates", "/api/viz/journeys", "/api/viz/network"):
+            assert c.get(path).status_code == 404
+
+
+def test_insights_build_checks_its_evidence():
+    import insights_build as ib
+    items = {
+        "B0": {"ref": "b:0", "kind": "b", "b": {"text": {"ko": "빨리 내놓고 고객 반응을 보며 고친다", "en": "Ship fast"}}},
+        "S0": {"ref": "s:0", "kind": "s", "s": {"title": {"ko": "2015년의 피벗"}, "summary": {"ko": "제품을 바꿨다"}},
+               "scene": "그때가 2015년이었는데요"},
+        "S1": {"ref": "s:1", "kind": "s", "s": {"title": {"ko": "첫 투자"}, "summary": {"ko": "투자를 받았다"}}, "scene": ""},
+    }
+    obj = {
+        "stances": [{"axis": "speed", "side": "left", "strength": 2, "item": "B0", "phrase": "빨리 내놓고 고객 반응을 보며"},
+                    {"axis": "focus", "side": "left", "strength": 2, "item": "B0", "phrase": "하나에만 집중한다"},  # not in the item
+                    {"axis": "market", "side": "up", "strength": 2, "item": "B0", "phrase": "빨리 내놓고 고객"}],
+        "stories": [{"item": "S0", "stage": "pivot", "year": 2015}, {"item": "S1", "stage": "funding", "year": 2018},
+                    {"item": "B0", "stage": "growth", "year": None}],
+        "orgs": [{"ko": "구름상회", "en": "", "rel": "founded"}, {"ko": "", "en": "Nowhere Inc", "rel": "worked"}],
+    }
+    rec, dropped = ib.check(obj, items, "구름상회 대표")
+    assert rec["stances"] == {"speed": {"pos": -2, "ref": "b:0"}}
+    assert rec["stories"] == [{"ref": "s:0", "stage": "pivot", "year": 2015}, {"ref": "s:1", "stage": "funding", "year": None}]
+    assert rec["orgs"] == [{"ko": "구름상회", "en": "", "rel": "founded"}]
+    assert dropped["stance"] == 2 and dropped["story_year"] == 1 and dropped["org"] == 1

@@ -10,7 +10,10 @@ import { initSuggest } from './suggest.js';
 import { createComposer } from './composer.js';
 import { pager } from './pager.js';
 import * as convos from './convos.js';
-import { createInsights, parseTerms } from './insights.js';
+import { createInsights, parseTerms, setVizViews } from './insights.js';
+import { sanitizeHeat, paintHeat, heatLegend } from './heat.js';
+import { createCompare, parseIds } from './compare.js';
+import { createPeopleViz } from './people-viz.js';
 import { loadCatalog, exploreSection, pick, promptOf } from './explore.js';
 import {
   PID_RE, KINDS, sanitizeCard, sanitizeDetail, nameOf, companyRole, eraText, avatar, aiTag, disclaimerLine,
@@ -47,7 +50,7 @@ function normalizeBase(raw) {
 const backend = MOCK ? (await import('./mock.js')).createMock({ version: MOCK_VERSION }) : createApi(API_BASE);
 
 /** What the server can do. Everything v2 starts off and is switched on by /api/meta. */
-const F = { v2: false, filters: false, browse: false, suggest: false, moments: false, group: false, share: false, history: false, personas: false, viz: false };
+const F = { v2: false, filters: false, browse: false, suggest: false, moments: false, group: false, share: false, history: false, personas: false, viz: false, heat: false };
 let META = null;
 let HEALTH = null;
 let CATALOG = null;
@@ -87,7 +90,7 @@ function readRoute(search = location.search) {
   const p = new URLSearchParams(search);
   const r = {
     view: 'home', q: (p.get('q') || '').trim().slice(0, 500), a: '', th: '', v: '', t: 0, vq: '', lq: '',
-    ceo: '', cq: '', kind: 'all', cch: 'all', csort: 'featured', viz: '', kw: '', vch: 'all', mkind: 'all',
+    ceo: '', cq: '', kind: 'all', cch: 'all', csort: 'featured', viz: '', kw: '', vch: 'all', mkind: 'all', ids: '',
     mode: p.get('mode') === 'search' ? 'search' : 'ask',
     ch: ['ko', 'en'].includes(p.get('ch')) ? p.get('ch') : 'all',
     from: YEAR_RE.test(p.get('from') || '') ? p.get('from') : '',
@@ -119,14 +122,16 @@ function readRoute(search = location.search) {
       r.csort = CSORTS.includes(p.get('csort')) ? p.get('csort') : 'featured';
       r.p = Math.min(CEO_MAX_PAGE, r.p);
     }
-  } else if (['trends', 'map'].includes(p.get('viz'))) {
-    // v5 visual views: ?viz=trends (&kw=ai,covid &vch=ko) and ?viz=map (&mkind=investor).
+  } else if (['trends', 'map', 'compare', 'debates', 'journeys', 'network'].includes(p.get('viz'))) {
+    // v5 visual views: ?viz=trends (&kw=ai,covid &vch=ko), ?viz=map (&mkind=investor),
+    // ?viz=compare (&ids=a,b,c).
     r.view = 'viz';
     r.viz = p.get('viz');
     r.q = '';
     r.kw = parseTerms(p.get('kw')).join(',');
     r.vch = ['ko', 'en'].includes(p.get('vch')) ? p.get('vch') : 'all';
     r.mkind = KINDS.includes(p.get('mkind')) ? p.get('mkind') : 'all';
+    r.ids = parseIds(p.get('ids')).join(',');
   } else if (p.get('lib') === '1') {
     r.view = 'library';
     r.p = Math.min(LIB_MAX_PAGE, r.p);
@@ -163,8 +168,10 @@ function buildUrl(r) {
     if (r.lq) p.set('lq', r.lq);
     if (r.p > 1) p.set('p', String(r.p));
   } else if (r.view === 'viz') {
-    p.set('viz', r.viz === 'map' ? 'map' : 'trends');
-    if (r.viz === 'map') {
+    p.set('viz', ['map', 'compare', 'debates', 'journeys', 'network'].includes(r.viz) ? r.viz : 'trends');
+    if (r.viz === 'compare') {
+      if (r.ids) p.set('ids', r.ids);
+    } else if (r.viz === 'map') {
       if (r.mkind && r.mkind !== 'all') p.set('mkind', r.mkind);
     } else {
       if (r.kw) p.set('kw', r.kw);
@@ -264,6 +271,24 @@ const insights = createInsights({
   go: (id) => go({ view: 'persona', ceo: id }, { focus: 'content' }),
   setUrl: (patch) => { if (route.view === 'viz') retitleUrl({ ...route, ...patch }); },
 });
+const compare = createCompare({
+  backend,
+  content,
+  newController: () => newController(),
+  releaseController: (c) => controllers.delete(c),
+  notice: (err, opts) => notice(err, opts),
+  personaHref: (id) => personaHref(id),
+  setUrl: (patch) => { if (route.view === 'viz' && route.viz === 'compare') retitleUrl({ ...route, ...patch }); },
+});
+const peopleViz = createPeopleViz({
+  backend,
+  content,
+  newController: () => newController(),
+  releaseController: (c) => controllers.delete(c),
+  notice: (err, opts) => notice(err, opts),
+  personaHref: (id) => personaHref(id),
+});
+const PVIZ = ['debates', 'journeys', 'network'];
 function newController() {
   const c = new AbortController();
   controllers.add(c);
@@ -337,9 +362,15 @@ function show(r, { focus = 'none' } = {}) {
     viewVideo(r, cached && cached.kind === 'video' ? cached : null);
   } else if (r.view === 'viz') {
     snapshot = { kind: 'viz', r };
-    if (r.viz === 'map') insights.viewMap(r); else insights.viewTrends(r);
+    if (r.viz !== 'compare') compare.leave();
+    if (!PVIZ.includes(r.viz)) peopleViz.leave();
+    if (r.viz === 'compare' || PVIZ.includes(r.viz)) insights.leave();
+    if (r.viz === 'compare') compare.view(r);
+    else if (PVIZ.includes(r.viz)) peopleViz.view(r);
+    else if (r.viz === 'map') insights.viewMap(r);
+    else insights.viewTrends(r);
   }
-  if (r.view !== 'viz') insights.leave();
+  if (r.view !== 'viz') { insights.leave(); compare.leave(); peopleViz.leave(); }
   setBusyUi();
   if (focus === 'content') {
     // The video view focuses its title itself, once the real title is in.
@@ -1491,8 +1522,12 @@ function paintChatBar() {
     'aria-disabled': s.personaState === 'ready' ? null : 'true',
     onclick: (e) => openProfile(e.currentTarget),
   }, icon('person'), el('span', { text: t('profileOpen') })) : null;
+  const cmp = s && s.personaId && F.viz ? el('a', {
+    class: 'btn btn-quiet', href: `?viz=compare&ids=${encodeURIComponent(s.personaId)}`, 'data-nav': true,
+  }, icon('grid'), el('span', { text: t('compareWith') })) : null;
   chat.bar.replaceChildren(...[
     profile,
+    cmp,
     chat.recentBtn,
     el('button', { type: 'button', class: 'btn btn-line', onclick: newChat }, icon('plus'), el('span', { text: t('newChat') })),
   ].filter(Boolean));
@@ -2216,7 +2251,7 @@ async function runSearch(r) {
   const s = {
     kind: 'search', q: r.q, f: { ch: r.ch, from: r.from, to: r.to, sort: r.sort }, page: r.p,
     grouped: F.group, groups: [], results: [], total: null, capped: false, pages: null, hasNext: false,
-    phase: 'loading', error: null, extra: {},
+    phase: 'loading', error: null, extra: {}, heat: null,
   };
   snapshot = s;
   document.title = `${r.q} · ${t('brand')}`;
@@ -2255,6 +2290,7 @@ async function runSearch(r) {
     }
     s.phase = count ? 'done' : r.p > 1 ? 'badpage' : 'empty';
     renderSearch();
+    if (count && s.grouped && F.heat) loadSearchHeat(s);
     if (!count) announce(r.p > 1 ? t('pageMissing') : t('emptyTitle'));
     else if (s.grouped) announce(t('srGroups', s.groups.length, s.groups.reduce((a, g) => a + g.moments.length, 0)));
     else announce(t('srResults', s.results.length));
@@ -2270,6 +2306,30 @@ async function runSearch(r) {
     }
     renderSearch();
     announce(noticeText(e)[0]);
+  } finally {
+    controllers.delete(ctrl);
+  }
+}
+
+// Scene heatmap: one request for the page's videos, painted into the timelines already
+// on screen (and into any re-rendered item later). Best effort: errors only skip it.
+async function loadSearchHeat(s) {
+  const ids = s.groups.map((g) => g.video.video_id).filter((v) => YT_ID.test(v) || MOCK).slice(0, 12);
+  if (!ids.length || !backend.vizHeat) return;
+  const ctrl = newController();
+  try {
+    const body = await backend.vizHeat(s.q, ids, ctrl.signal);
+    if (snapshot !== s) return;
+    s.heat = sanitizeHeat(body);
+    for (const g of s.groups) {
+      const h = s.heat[g.video.video_id];
+      const li = content.querySelector(`.vg[data-video="${g.video.video_id}"]`);
+      if (h && li) paintHeat(li.querySelector('.tl'), g.video, h);
+    }
+    const list = content.querySelector('.results .vgroups');
+    if (list && Object.keys(s.heat).length && !content.querySelector('.results .heat-legend')) list.before(heatLegend());
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
   } finally {
     controllers.delete(ctrl);
   }
@@ -2310,6 +2370,7 @@ function renderSearch() {
     const list = el('ol', { class: s.grouped ? 'vgroups' : 'vgroups is-flat', role: 'list', start: s.grouped ? null : String((s.page - 1) * PAGE_K + 1) });
     if (s.grouped) s.groups.forEach((g) => list.append(groupItem(g)));
     else s.results.forEach((m) => list.append(hitItem(m)));
+    if (s.heat && Object.keys(s.heat).length) wrap.append(heatLegend());
     wrap.append(list);
     const nav = pager({ page: s.page, pages: s.pages, hasNext: s.hasNext, href: (n) => buildUrl({ ...route, view: 'search', p: n }), label: t('pagerSearch') });
     if (nav) wrap.append(nav);
@@ -2357,6 +2418,7 @@ function groupItem(g) {
   const body = el('div', { class: 'vg-body' });
   const tl = timeline(v, g.moments, { queue: 'search' });
   if (tl) body.append(tl);
+  if (tl && s.heat && s.heat[v.video_id]) paintHeat(tl, v, s.heat[v.video_id]);
   body.append(el('ol', { class: 'vg-moments', role: 'list' }, ...g.moments.map((m) => el('li', {}, momentButton(m, 'search', tid)))));
   const extra = s.extra[v.video_id] || {};
   const actions = el('div', { class: 'vg-actions' });
@@ -2803,6 +2865,7 @@ function paintVideo() {
     found.push(el('h3', { class: 'route-title', id: 'vfound-h', text: t('videoMomentsTitle', s.moments.length) }));
     const tl = timeline(v, s.moments, { queue: 'video' });
     if (tl) found.push(tl);
+    if (tl && s.heat && s.heat.q === s.q && s.heat.data) { paintHeat(tl, v, s.heat.data); found.push(heatLegend()); }
     found.push(el('ol', { class: 'vg-moments is-wide', role: 'list' }, ...s.moments.map((m) => el('li', {}, momentButton(m, 'video', 'video-h')))));
   }
   const mark = focusMark(vref.found);
@@ -2828,6 +2891,14 @@ async function findInVideo(q, { push }) {
     s.phase = s.moments.length ? 'done' : 'empty';
     paintVideo();
     announce(s.moments.length ? t('videoMomentsTitle', s.moments.length) : t('emptyTitle'));
+    if (s.moments.length && F.heat && backend.vizHeat) {
+      try {
+        const hb = await backend.vizHeat(q, [s.id], ctrl.signal);
+        if (snapshot !== s || s.q !== q) return;
+        const data = sanitizeHeat(hb)[s.id];
+        if (data) { s.heat = { q, data }; paintVideo(); }
+      } catch (err) { if (err && err.name === 'AbortError') return; }
+    }
   } catch (err) {
     if (err && err.name === 'AbortError') return;
     s.phase = 'error';
@@ -3068,7 +3139,7 @@ function rerender() {
   else if (snapshot && snapshot.kind === 'search') renderSearch();
   else if (snapshot && snapshot.kind === 'library') { buildLibraryShell(); syncLibrary(snapshot.r); paintLibrary(); }
   else if (snapshot && snapshot.kind === 'video') paintVideo();
-  else if (route.view === 'viz') insights.relabel(route);
+  else if (route.view === 'viz') { if (route.viz === 'compare') compare.relabel(route); else if (PVIZ.includes(route.viz)) peopleViz.relabel(route); else insights.relabel(route); }
   player.relabel();
 }
 
@@ -3138,7 +3209,9 @@ async function detectFeatures(wait = 3000) {
       personas: !!(meta.personas && typeof meta.personas === 'object' && Number(meta.personas.count) > 0),
       // v5: keyword trends and the people map.
       viz: !!(meta.viz && typeof meta.viz === 'object' && meta.viz.trends === true),
+      heat: !!(meta.viz && typeof meta.viz === 'object' && meta.viz.heat === true),
     });
+    setVizViews(meta.viz && typeof meta.viz === 'object' ? meta.viz : null);
     result = 'v2';
   } catch (err) {
     // v1 server (or meta unavailable): keep every v2 feature off for now.

@@ -170,7 +170,7 @@ export const ghostPersonaCards = (n) => Array.from({ length: n }, () => el('li',
 // ---------------------------------------------------------------------------
 // Profile: moments the player can play, and the sheet
 // ---------------------------------------------------------------------------
-const momentAt = (p, x) => {
+export const momentAt = (p, x) => {
   const v = p.videos.find((y) => y.video_id === x.video_id);
   if (!v) return null;
   return {

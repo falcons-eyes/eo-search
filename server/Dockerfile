@@ -17,7 +17,7 @@ COPY requirements.txt .
 RUN pip install -r requirements.txt
 
 COPY eo_search ./eo_search
-COPY ingest.py personas_build.py viz_build.py ./
+COPY ingest.py personas_build.py viz_build.py insights_build.py ./
 
 # uvicorn's own access log is off: the app writes one structured line per request
 # (request id, route template, status, latency; never client IPs or query text).

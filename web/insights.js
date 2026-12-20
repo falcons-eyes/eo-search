@@ -30,6 +30,26 @@ export function periodLabel(id, { short = false } = {}) {
 /** Parse ?kw= into at most MAX_SEL known-looking ids (the server's list decides the rest). */
 export const parseTerms = (s) => [...new Set(String(s || '').split(',').map((x) => x.trim()).filter((x) => TERM_RE.test(x)))].slice(0, MAX_SEL);
 
+const ALL_VIEWS = [['trends', 'vizTrends', 'trendsLede'], ['map', 'vizMap', 'mapLede'], ['compare', 'vizCompare', 'compareLede'],
+  ['debates', 'vizDebates', 'debatesLede'], ['journeys', 'vizJourneys', 'journeysLede'], ['network', 'vizNetwork', 'networkLede']];
+let VIEWS = ALL_VIEWS.slice(0, 3);
+/** Which visual views this server offers (from /api/meta viz flags). */
+export function setVizViews(flags) {
+  VIEWS = ALL_VIEWS.filter(([v]) => ['trends', 'map', 'compare'].includes(v) || (flags && flags[v] === true));
+}
+
+/** The shared head of the visual views: tabs, title, lede. */
+export function vizHead(which) {
+  const cur = ALL_VIEWS.find((x) => x[0] === which) || ALL_VIEWS[0];
+  const tabs = el('nav', { class: 'viz-tabs', 'aria-label': t('vizTabsLabel') },
+    ...VIEWS.map(([v, key]) =>
+      el('a', { class: 'viz-tab', href: `?viz=${v}`, 'data-nav': true, 'aria-current': v === which ? 'page' : null }, el('span', { text: t(key) }))));
+  return el('div', { class: 'viz-head' },
+    tabs,
+    el('h2', { class: 'results-title', id: 'viz-h', text: t(cur[1]) }),
+    el('p', { class: 'ceos-lede', text: t(cur[2]) }));
+}
+
 /**
  * deps: { backend, content, newController, releaseController, notice, momentButton,
  *         setUrl(patch), personaHref(id) }
@@ -39,16 +59,7 @@ export function createInsights(deps) {
   const trendsCache = new Map(); // channel -> response
   let mapCache = null;
 
-  // ------------------------------------------------------------------ shared head
-  function head(which) {
-    const tabs = el('nav', { class: 'viz-tabs', 'aria-label': t('vizTabsLabel') },
-      ...[['trends', 'vizTrends', 'grid'], ['map', 'vizMap', 'person']].map(([v, key]) =>
-        el('a', { class: 'viz-tab', href: `?viz=${v}`, 'data-nav': true, 'aria-current': v === which ? 'page' : null }, el('span', { text: t(key) }))));
-    return el('div', { class: 'viz-head' },
-      tabs,
-      el('h2', { class: 'results-title', id: 'viz-h', text: t(which === 'map' ? 'vizMap' : 'vizTrends') }),
-      el('p', { class: 'ceos-lede', text: t(which === 'map' ? 'mapLede' : 'trendsLede') }));
-  }
+  const head = vizHead;
 
   function loadingBox() {
     return el('div', { class: 'viz-loading', role: 'status' }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), el('span', { text: t('vizLoading') }));
@@ -765,7 +776,9 @@ const color = (s, id) => (s.slots.has(id) ? `sl-${s.slots.get(id) + 1}` : '');
             el('p', { class: 'map-card-sub', text: [pk(p.company), kindLabel].filter(Boolean).join(' · ') }))),
         p.tagline.ko || p.tagline.en ? el('p', { class: 'map-card-tag', text: `“${pk(p.tagline)}”` }) : null,
         el('p', { class: 'map-card-meta' }, island ? el('span', { text: pk(island.label) }) : null, el('span', { class: 'tnum', text: t('vizVideosN', formatNumber(p.n)) })),
-        el('a', { class: 'btn btn-line map-card-go', href: deps.personaHref(p.id), 'data-nav': true }, icon('chat'), el('span', { text: t('mapTalk') })));
+        el('div', { class: 'map-card-actions' },
+          el('a', { class: 'btn btn-line map-card-go', href: deps.personaHref(p.id), 'data-nav': true }, icon('chat'), el('span', { text: t('mapTalk') })),
+          el('a', { class: 'btn btn-quiet map-card-go', href: `?viz=compare&ids=${encodeURIComponent(p.id)}`, 'data-nav': true }, icon('grid'), el('span', { text: t('compareWith') }))));
     }
     s.card.hidden = false;
     s.card.classList.toggle('is-pinned', pinned);

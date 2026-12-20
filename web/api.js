@@ -168,6 +168,11 @@ export function create(base) {
       getJSON(base, `/api/viz/trends/${encodeURIComponent(term)}/moments`, { period, channel: channel && channel !== 'all' ? channel : '', limit }, signal),
     /** GET /api/viz/map → {points: [{id, x, y, c, name, company, kind, ...}], clusters: [{id, label, n, x, y}]}. */
     vizMap: (signal) => getJSON(base, '/api/viz/map', null, signal),
+    /** GET /api/viz/heat?q=&v=id,id → {dense, videos: {id: {duration, segs: [[start, end, score, chunk_id]]}}}. */
+    vizDebates: (signal) => getJSON(base, '/api/viz/debates', null, signal),
+    vizJourneys: (signal) => getJSON(base, '/api/viz/journeys', null, signal),
+    vizNetwork: (signal) => getJSON(base, '/api/viz/network', null, signal),
+    vizHeat: (q, videoIds, signal) => getJSON(base, '/api/viz/heat', { q, v: videoIds.join(',') }, signal),
     /** GET /api/personas/{id} → Card + profile (bio, beliefs, stories, quotes, starters, videos, disclaimer). */
     persona: (id, signal) => getJSON(base, `/api/personas/${encodeURIComponent(id)}`, null, signal),
     /**
