@@ -11,6 +11,7 @@ import logging
 import math
 import re
 import secrets
+import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -54,6 +55,7 @@ from .personas import SORTS as PERSONA_SORTS
 from .resilience import Busy, SlotGate
 from .store import OWNER_KEY_RE, AnswerCache, AnswerStore, iso, new_answer_id, owner_hash, same_owner
 from .verify import answer_verifier
+from .viz import TERMS_BY_ID, PERIOD_RE, MAX_MOMENTS, PeopleMap, Trends
 
 log = logging.getLogger("eo_search")
 access_log = logging.getLogger("eo_search.access")
@@ -535,6 +537,7 @@ def create_app(
     verifiers: list[Verifier] | None = None,
     personas: PersonaRegistry | None = None,
     persona_prompts: Any = None,
+    people_map: PeopleMap | None = None,
 ) -> FastAPI:
     """`verifiers` defaults to [verify.answer_verifier]; pass [] to run none.
     `personas` defaults to the registry in settings.persona_dir (empty if missing);
@@ -548,6 +551,14 @@ def create_app(
         except Exception as e:  # noqa: BLE001 - personas are optional; search must start
             log.warning("personas disabled: %s", type(e).__name__)
             return PersonaRegistry()
+
+    async def warm_trends() -> None:
+        try:
+            idx = app.state.index
+            if idx is not None:
+                await run_in_threadpool(trends_for, idx)
+        except Exception as e:  # noqa: BLE001 - built again on first use
+            log.warning("trends warm-up failed: %s", type(e).__name__)
 
     async def purge_loop() -> None:
         while True:
@@ -596,6 +607,8 @@ def create_app(
             app.state.channel_stats = app.state.index.channel_stats()
         if app.state.personas is None:
             app.state.personas = await run_in_threadpool(load_personas, app.state.index)
+        if app.state.people_map is None:
+            app.state.people_map = await run_in_threadpool(PeopleMap.load, settings.persona_dir)
         if app.state.store is None and settings.state_dir:
             try:
                 app.state.store = await run_in_threadpool(
@@ -605,12 +618,16 @@ def create_app(
         if app.state.llm is None:
             app.state.llm = LLMClient(settings)
         purger = asyncio.create_task(purge_loop()) if settings.store_purge_interval > 0 else None
+        # Trends take a few seconds to count; do it now so the first visitor does not wait.
+        warm = asyncio.create_task(warm_trends())
         try:
             yield
         finally:
             if purger is not None:
                 purger.cancel()
                 await asyncio.gather(purger, return_exceptions=True)
+            warm.cancel()
+            await asyncio.gather(warm, return_exceptions=True)
             try:
                 await app.state.llm.aclose()
             except Exception as e:  # noqa: BLE001
@@ -629,6 +646,9 @@ def create_app(
     app.state.store = store
     app.state.personas = personas if personas is not None else (load_personas(index) if index is not None else None)
     app.state.persona_prompts = persona_prompts
+    app.state.people_map = people_map if people_map is not None else (
+        PeopleMap.load(settings.persona_dir) if index is not None else None)
+    app.state.trends = None  # (index, Trends), built on first use
     app.state.cache = AnswerCache(settings.answer_cache_ttl, settings.answer_cache_size)
     app.state.limiter = RateLimiter(settings.rate_max_keys)
     app.state.llm_gate = SlotGate(settings.llm_concurrency, settings.llm_max_queue, settings.llm_queue_timeout, "llm",
@@ -828,6 +848,7 @@ def create_app(
         n_personas = len(personas_reg())
         if n_personas:
             body["personas"] = {"count": n_personas}
+        body["viz"] = {"trends": True, "map": bool(n_personas and app.state.people_map is not None)}
         return body
 
     # ------------------------------------------------------------------ search
@@ -1005,6 +1026,53 @@ def create_app(
             return _err("not_found", 404)
         idx = ready_index()
         return p.detail(lambda vid: idx.video_obj(vid) if vid in idx.videos else None)
+
+    # ------------------------------------------------------------------ viz (v5)
+
+    trends_lock = threading.Lock()
+
+    def trends_for(idx: SearchIndex) -> Trends:
+        with trends_lock:  # one build at a time; later callers get the cached result
+            cur = app.state.trends
+            if cur is None or cur[0] is not idx:
+                cur = (idx, Trends.build(idx))
+                app.state.trends = cur
+            return cur[1]
+
+    @app.get("/api/viz/trends")
+    async def viz_trends(request: Request, channel: str = "all"):
+        if channel not in ("all", "ko", "en"):
+            raise BadRequest("params")
+        if (r := rate_limited(request, "viz", settings.rate_get_per_min)) is not None:
+            return r
+        idx = ready_index()
+        tr = await run_in_threadpool(trends_for, idx)
+        return {"channel": channel, **tr.series(channel)}
+
+    @app.get("/api/viz/trends/{term}/moments")
+    async def viz_trend_moments(request: Request, term: str, period: str = "", channel: str = "all", limit: int = 12):
+        if (term not in TERMS_BY_ID or not PERIOD_RE.match(period) or channel not in ("all", "ko", "en")
+                or not (1 <= limit <= MAX_MOMENTS)):
+            raise BadRequest("params")
+        if (r := rate_limited(request, "viz", settings.rate_get_per_min)) is not None:
+            return r
+        idx = ready_index()
+        tr = await run_in_threadpool(trends_for, idx)
+        if period not in tr.periods:
+            raise BadRequest("params")
+        total, results = await run_in_threadpool(tr.moments, idx, term, period, channel, limit)
+        t = TERMS_BY_ID[term]
+        return {"term": {"id": t.id, "label": {"ko": t.ko, "en": t.en}}, "period": period,
+                "channel": channel, "total": total, "results": results}
+
+    @app.get("/api/viz/map")
+    async def viz_map(request: Request):
+        if (r := rate_limited(request, "viz", settings.rate_get_per_min)) is not None:
+            return r
+        pm: PeopleMap | None = app.state.people_map
+        if pm is None or not len(personas_reg()):
+            return _err("not_found", 404)
+        return pm.payload(personas_reg())
 
     # ------------------------------------------------------------------ answers
 

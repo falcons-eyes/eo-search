@@ -45,6 +45,8 @@ const ICONS = {
   grid: ['M4 4h7v7H4z', 'M13 4h7v7h-7z', 'M4 13h7v7H4z', 'M13 13h7v7h-7z'],
   chat: ['M20 15a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2z', 'M8 9h8', 'M8 12.5h5'],
   person: ['M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8z', 'M4.5 20a7.5 7.5 0 0 1 15 0'],
+  chart: ['M4 19h16', 'M5 15c3-1 4-7 7-7s4 4 7 2'],
+  map: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M8.5 9.5h.01', 'M15 8h.01', 'M14 15h.01', 'M9 15.5h.01'],
 };
 export function icon(name, cls = '') {
   const svg = document.createElementNS(SVG_NS, 'svg');

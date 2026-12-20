@@ -10,6 +10,7 @@ import { initSuggest } from './suggest.js';
 import { createComposer } from './composer.js';
 import { pager } from './pager.js';
 import * as convos from './convos.js';
+import { createInsights, parseTerms } from './insights.js';
 import { loadCatalog, exploreSection, pick, promptOf } from './explore.js';
 import {
   PID_RE, KINDS, sanitizeCard, sanitizeDetail, nameOf, companyRole, eraText, avatar, aiTag, disclaimerLine,
@@ -46,7 +47,7 @@ function normalizeBase(raw) {
 const backend = MOCK ? (await import('./mock.js')).createMock({ version: MOCK_VERSION }) : createApi(API_BASE);
 
 /** What the server can do. Everything v2 starts off and is switched on by /api/meta. */
-const F = { v2: false, filters: false, browse: false, suggest: false, moments: false, group: false, share: false, history: false, personas: false };
+const F = { v2: false, filters: false, browse: false, suggest: false, moments: false, group: false, share: false, history: false, personas: false, viz: false };
 let META = null;
 let HEALTH = null;
 let CATALOG = null;
@@ -66,6 +67,7 @@ const selSort = $('#sort');
 const peek = $('#peek');
 const keysDialog = $('#keys');
 const navCeo = $('#nav-ceo');
+const navViz = $('#nav-viz');
 const finePointer = window.matchMedia('(pointer: fine)');
 
 // ---------------------------------------------------------------------------
@@ -85,7 +87,7 @@ function readRoute(search = location.search) {
   const p = new URLSearchParams(search);
   const r = {
     view: 'home', q: (p.get('q') || '').trim().slice(0, 500), a: '', th: '', v: '', t: 0, vq: '', lq: '',
-    ceo: '', cq: '', kind: 'all', cch: 'all', csort: 'featured',
+    ceo: '', cq: '', kind: 'all', cch: 'all', csort: 'featured', viz: '', kw: '', vch: 'all', mkind: 'all',
     mode: p.get('mode') === 'search' ? 'search' : 'ask',
     ch: ['ko', 'en'].includes(p.get('ch')) ? p.get('ch') : 'all',
     from: YEAR_RE.test(p.get('from') || '') ? p.get('from') : '',
@@ -117,6 +119,14 @@ function readRoute(search = location.search) {
       r.csort = CSORTS.includes(p.get('csort')) ? p.get('csort') : 'featured';
       r.p = Math.min(CEO_MAX_PAGE, r.p);
     }
+  } else if (['trends', 'map'].includes(p.get('viz'))) {
+    // v5 visual views: ?viz=trends (&kw=ai,covid &vch=ko) and ?viz=map (&mkind=investor).
+    r.view = 'viz';
+    r.viz = p.get('viz');
+    r.q = '';
+    r.kw = parseTerms(p.get('kw')).join(',');
+    r.vch = ['ko', 'en'].includes(p.get('vch')) ? p.get('vch') : 'all';
+    r.mkind = KINDS.includes(p.get('mkind')) ? p.get('mkind') : 'all';
   } else if (p.get('lib') === '1') {
     r.view = 'library';
     r.p = Math.min(LIB_MAX_PAGE, r.p);
@@ -152,6 +162,14 @@ function buildUrl(r) {
     if (r.sort === 'oldest') p.set('sort', 'oldest');
     if (r.lq) p.set('lq', r.lq);
     if (r.p > 1) p.set('p', String(r.p));
+  } else if (r.view === 'viz') {
+    p.set('viz', r.viz === 'map' ? 'map' : 'trends');
+    if (r.viz === 'map') {
+      if (r.mkind && r.mkind !== 'all') p.set('mkind', r.mkind);
+    } else {
+      if (r.kw) p.set('kw', r.kw);
+      if (r.vch && r.vch !== 'all') p.set('vch', r.vch);
+    }
   } else if (r.view === 'ceos') {
     p.set('ceo', '');
     if (r.cq) p.set('cq', r.cq);
@@ -233,6 +251,19 @@ function abortAll() {
   for (const c of controllers) c.abort();
   controllers.clear();
 }
+
+const insights = createInsights({
+  backend,
+  content,
+  newController: () => newController(),
+  releaseController: (c) => controllers.delete(c),
+  notice: (err, opts) => notice(err, opts),
+  momentButton: (m, queue) => momentButton(m, queue),
+  toast: (msg) => toast(msg),
+  personaHref: (id) => personaHref(id),
+  go: (id) => go({ view: 'persona', ceo: id }, { focus: 'content' }),
+  setUrl: (patch) => { if (route.view === 'viz') retitleUrl({ ...route, ...patch }); },
+});
 function newController() {
   const c = new AbortController();
   controllers.add(c);
@@ -304,7 +335,11 @@ function show(r, { focus = 'none' } = {}) {
     viewCeos(r, settled(cached, 'ceos') ? cached : null, { keepShell: sameCeos });
   } else if (r.view === 'video') {
     viewVideo(r, cached && cached.kind === 'video' ? cached : null);
+  } else if (r.view === 'viz') {
+    snapshot = { kind: 'viz', r };
+    if (r.viz === 'map') insights.viewMap(r); else insights.viewTrends(r);
   }
+  if (r.view !== 'viz') insights.leave();
   setBusyUi();
   if (focus === 'content') {
     // The video view focuses its title itself, once the real title is in.
@@ -330,9 +365,9 @@ function settled(c, kind) {
 function syncControls(r) {
   if (r.view === 'search') input.value = r.q;
   else if (r.view !== 'video') input.value = '';
-  const mode = r.view === 'search' ? 'search' : ['home', 'library', 'video', 'ceos'].includes(r.view) ? currentMode() : 'ask';
+  const mode = r.view === 'search' ? 'search' : ['home', 'library', 'video', 'ceos', 'viz'].includes(r.view) ? currentMode() : 'ask';
   form.querySelector(`input[name="mode"][value="${mode}"]`).checked = true;
-  if (!['library', 'video', 'ceos', 'persona'].includes(r.view)) {
+  if (!['library', 'video', 'ceos', 'persona', 'viz'].includes(r.view)) {
     form.querySelector(`input[name="channel"][value="${r.ch}"]`).checked = true;
     selFrom.value = r.from;
     selTo.value = r.to;
@@ -3033,17 +3068,24 @@ function rerender() {
   else if (snapshot && snapshot.kind === 'search') renderSearch();
   else if (snapshot && snapshot.kind === 'library') { buildLibraryShell(); syncLibrary(snapshot.r); paintLibrary(); }
   else if (snapshot && snapshot.kind === 'video') paintVideo();
+  else if (route.view === 'viz') insights.relabel(route);
   player.relabel();
 }
 
 /** The header's "CEO와 대화" link: shown when the server has personas, current on their pages. */
 function paintNav() {
   if (!navCeo) return;
-  navCeo.closest('nav').hidden = !F.personas;
+  navCeo.closest('nav').hidden = !F.personas && !F.viz;
+  navCeo.hidden = !F.personas;
   navCeo.href = ceosHref();
   const here = route.view === 'ceos' || route.view === 'persona';
   if (here) navCeo.setAttribute('aria-current', 'page');
   else navCeo.removeAttribute('aria-current');
+  if (navViz) {
+    navViz.hidden = !F.viz;
+    if (route.view === 'viz') navViz.setAttribute('aria-current', 'page');
+    else navViz.removeAttribute('aria-current');
+  }
 }
 
 function applyLanguage() {
@@ -3094,6 +3136,8 @@ async function detectFeatures(wait = 3000) {
       share: f.share !== false, history: f.history !== false,
       // v4: "CEO와 대화" when the server has persona data.
       personas: !!(meta.personas && typeof meta.personas === 'object' && Number(meta.personas.count) > 0),
+      // v5: keyword trends and the people map.
+      viz: !!(meta.viz && typeof meta.viz === 'object' && meta.viz.trends === true),
     });
     result = 'v2';
   } catch (err) {

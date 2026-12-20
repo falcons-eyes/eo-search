@@ -159,6 +159,15 @@ export function create(base) {
         q, kind: kind && kind !== 'all' ? kind : '', channel: channel && channel !== 'all' ? channel : '',
         sort: sort && sort !== 'featured' ? sort : '', limit, offset: offset || '',
       }, signal),
+    // v5 visual views. See docs/API.md v5.
+    /** GET /api/viz/trends → {periods: [{id, videos}], terms: [{id, label, videos: [n per period], total}], default}. */
+    vizTrends: ({ channel = 'all' } = {}, signal) =>
+      getJSON(base, '/api/viz/trends', { channel: channel && channel !== 'all' ? channel : '' }, signal),
+    /** GET /api/viz/trends/{term}/moments → {term, period, total, results: [Source]}. */
+    vizMoments: (term, { period, channel = 'all', limit = 12 }, signal) =>
+      getJSON(base, `/api/viz/trends/${encodeURIComponent(term)}/moments`, { period, channel: channel && channel !== 'all' ? channel : '', limit }, signal),
+    /** GET /api/viz/map → {points: [{id, x, y, c, name, company, kind, ...}], clusters: [{id, label, n, x, y}]}. */
+    vizMap: (signal) => getJSON(base, '/api/viz/map', null, signal),
     /** GET /api/personas/{id} → Card + profile (bio, beliefs, stories, quotes, starters, videos, disclaimer). */
     persona: (id, signal) => getJSON(base, `/api/personas/${encodeURIComponent(id)}`, null, signal),
     /**
