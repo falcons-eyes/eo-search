@@ -212,6 +212,7 @@ def test_insights_debates_journeys_network(index_dir, tmp_path):
                        "orgs": [{"ko": "구름상회", "en": "Gureum Co.", "rel": "founded"},
                                 {"ko": "가상캐피탈", "en": "Fictional Capital", "rel": "backed"}]},
         "byeol-park": {"stances": {}, "stories": [], "orgs": [{"ko": "", "en": "fictional capital", "rel": "worked"},
+                                                              {"ko": "구름상회", "en": "", "rel": "invested"},
                                                               {"ko": "별회사", "en": "", "rel": "boss"}]},
         "hidden-person": {"stances": {}, "stories": [], "orgs": [{"ko": "가상캐피탈", "en": "Fictional Capital", "rel": "worked"}]},
         "../etc": {"stances": {}, "stories": [], "orgs": []},
@@ -230,10 +231,15 @@ def test_insights_debates_journeys_network(index_dir, tmp_path):
         jr = c.get("/api/viz/journeys").json()
         assert [p["id"] for p in jr["people"]] == ["gureum-kim"]
         assert [(e["stage"], e["year"]) for e in jr["people"][0]["events"]] == [("crisis", 2019)]
+        assert [e["kind"] for e in jr["people"][0]["events"]] == ["story"] and ev["kind"] == "belief"
         net = c.get("/api/viz/network").json()
-        assert [o["name"]["en"] for o in net["orgs"]] == ["Fictional Capital"]  # two live people; hidden one ignored
+        # two live people each; the hidden one is ignored; ko-only 구름상회 joins ko+en 구름상회 / Gureum Co.
+        assert [(o["name"]["ko"], o["name"]["en"], o["n"]) for o in net["orgs"]] == [
+            ("가상캐피탈", "Fictional Capital", 2), ("구름상회", "Gureum Co.", 2)]
         assert {p["id"] for p in net["people"]} == {"gureum-kim", "byeol-park"}
-        assert {(l["person"], tuple(l["rel"])) for l in net["links"]} == {("gureum-kim", ("backed",)), ("byeol-park", ("worked",))}
+        assert {(l["org"], l["person"], tuple(l["rel"])) for l in net["links"]} == {
+            ("o-fictionalcapital", "gureum-kim", ("backed",)), ("o-fictionalcapital", "byeol-park", ("worked",)),
+            ("o-gureum", "gureum-kim", ("founded",)), ("o-gureum", "byeol-park", ("invested",))}
         assert "voice" not in json.dumps([deb, jr, net])
 
 
@@ -254,7 +260,8 @@ def test_insights_build_checks_its_evidence():
     obj = {
         "stances": [{"axis": "speed", "side": "left", "strength": 2, "item": "B0", "phrase": "빨리 내놓고 고객 반응을 보며"},
                     {"axis": "focus", "side": "left", "strength": 2, "item": "B0", "phrase": "하나에만 집중한다"},  # not in the item
-                    {"axis": "market", "side": "up", "strength": 2, "item": "B0", "phrase": "빨리 내놓고 고객"}],
+                    {"axis": "market", "side": "up", "strength": 2, "item": "B0", "phrase": "빨리 내놓고 고객"},
+                    {"axis": "funding", "side": "left", "strength": 1, "item": "S1", "phrase": "투자를 받았다"}],  # a story is no opinion
         "stories": [{"item": "S0", "stage": "pivot", "year": 2015}, {"item": "S1", "stage": "funding", "year": 2018},
                     {"item": "B0", "stage": "growth", "year": None}],
         "orgs": [{"ko": "구름상회", "en": "", "rel": "founded"}, {"ko": "", "en": "Nowhere Inc", "rel": "worked"}],
@@ -263,4 +270,15 @@ def test_insights_build_checks_its_evidence():
     assert rec["stances"] == {"speed": {"pos": -2, "ref": "b:0"}}
     assert rec["stories"] == [{"ref": "s:0", "stage": "pivot", "year": 2015}, {"ref": "s:1", "stage": "funding", "year": None}]
     assert rec["orgs"] == [{"ko": "구름상회", "en": "", "rel": "founded"}]
-    assert dropped["stance"] == 2 and dropped["story_year"] == 1 and dropped["org"] == 1
+    assert dropped["stance"] == 3 and dropped["story_year"] == 1 and dropped["org"] == 1
+
+
+def test_insights_build_blanks_org_spellings_no_profile_uses():
+    import insights_build as ib
+    people = {"a": {"orgs": [{"ko": "구름상회", "en": "Gureumo", "rel": "founded"},
+                             {"ko": "가짜", "en": "Fakeco", "rel": "worked"},
+                             {"ko": "구글", "en": "Google", "rel": "worked"}]}}
+    gone = ib.attest_orgs(people, "구름상회 대표. Worked at Google, then 구글 코리아")
+    assert gone == 3
+    assert people["a"]["orgs"] == [{"ko": "구름상회", "en": "", "rel": "founded"},
+                                   {"ko": "구글", "en": "Google", "rel": "worked"}]

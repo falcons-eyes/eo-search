@@ -438,3 +438,105 @@ Card에 아래 필드를 더해 준다.
 - 페르소나 데이터는 시작할 때 한 번 읽는다. 다시 만든 뒤에는 API를 재시작한다. 프로필 경로는 `people.json`에서 검증한 ID로만 만든다.
 - 답변 검증에는 v3 검증기 대신 페르소나 검증기를 쓴다. 1인칭을 지키는지, "저는 AI" 같은 말이 새지 않는지, 신원을 물으면 밝히는지, 약속을 하지 않는지 본다. 결과는 같은 `quality` 이벤트로 보낸다.
 - 로그에는 페르소나 ID와 숫자만 남긴다. 질문, 전사본, 프로필 내용은 남기지 않는다.
+
+# v5 추가 사항: 시각화
+
+화면에 그리는 데이터만 내보낸다. 전사본 전문은 내보내지 않고 근거 문장과 재생 위치만 준다.
+모든 `/api/viz/*`는 요청 수 제한 묶음 `viz`를 쓴다. 단, 히트맵은 검색과 같은 `search` 묶음을 쓴다.
+
+## GET /api/meta (v5)
+
+`"viz": {"trends", "map", "heat", "debates", "journeys", "network"}`가 붙고 값은 모두 `bool`이다.
+클라이언트는 `true`인 화면만 탭으로 보여 준다. `map`, `debates`, `journeys`, `network`는 페르소나 데이터가 있어야 켜진다.
+`debates`, `journeys`, `network`는 `insights.json`도 있어야 한다.
+
+## GET /api/viz/trends?channel=all|ko|en
+
+키워드별로 반기마다 영상 수를 센다.
+
+```json
+{"channel": "all", "basis": "…",
+ "periods": [{"id": "2026-H2", "from": "2026-07-01", "to": "2026-12-31", "videos": 61}],
+ "terms": [{"id": "ai", "label": {"ko": "AI", "en": "AI"}, "videos": [3, 5, …], "total": 120}],
+ "default": ["ai", "…"]}
+```
+
+`terms[].videos`는 `periods`와 같은 순서로 나열한 영상 수다.
+
+## GET /api/viz/trends/{term}/moments?period=…&channel=…&limit=12
+
+그 반기에 키워드가 나온 장면 목록이다. `limit`은 1부터 `MAX_MOMENTS`까지 받는다.
+`results[]`는 `n`, `chunk_id`, `video_id`, `channel`, `title`, `upload_date`, `duration`, `start`, `end`, `url`, `snippet`(약 300자), `match`를 담는다.
+모르는 `term`이나 `period`를 보내면 `400 bad_request`다.
+
+## GET /api/viz/map
+
+창업자 지도다. 좌표는 0..1로 정규화했다.
+
+```json
+{"built_at": "…",
+ "points": [{"id", "x", "y", "c", "name", "company", "kind", "channel", "tagline", "n_videos", "thumb_video_id", "featured"}],
+ "clusters": [{"id", "label": {"ko", "en"}, "terms": [], "auto": false, "n", "x", "y"}]}
+```
+
+공개된 사람이 3명 미만인 군집은 `clusters`에서 빠진다. 지도가 없으면 `404 not_found`다.
+
+## GET /api/viz/heat?q=…&v=id1,id2,…
+
+영상마다 질문과 가까운 구간을 보여 준다. `v`는 중복 없는 영상 ID 1~12개다.
+
+```json
+{"q": "투자", "dense": true,
+ "videos": {"<video_id>": {"duration": 812.0, "segs": [[start, end, score, chunk_id], …]}}}
+```
+
+`score`는 0..1이고 모든 영상에 같은 척도로 매긴다. 아카이브 전체 유사도의 중앙값이 0, 상위 0.5%가 1이다.
+전문 검색에 걸린 구간에는 0.15를 더한다. 의미 검색을 쓸 수 없으면 `dense: false`가 되고 점수는 전문 검색 적중 여부(0.5 또는 0)뿐이다.
+
+## GET /api/viz/debates
+
+8개 질문 축에 사람들의 입장을 놓는다. `pos`는 −2..2다. 음수는 왼쪽(`left`), 양수는 오른쪽(`right`)이며, 절댓값 2는 강하게 말한 경우다.
+
+```json
+{"built_at": "…",
+ "axes": [{"id": "speed", "left": {"ko", "en"}, "right": {"ko", "en"},
+           "people": [{"id", "name", "company", "kind", "thumb", "pos",
+                       "evidence": {"ref": "b:0", "kind": "belief|quote", "text": {"ko", "en"},
+                                    "video_id", "start", "title", "channel"}}]}]}
+```
+
+## GET /api/viz/journeys
+
+```json
+{"built_at": "…", "stages": [{"id": "founding", "label": {"ko", "en"}}],
+ "people": [{"id", "name", "company", "kind", "thumb",
+             "events": [{"ref": "s:2", "kind": "story", "text", "video_id", "start", "stage", "year", "title", "channel"}]}]}
+```
+
+`stage`는 `before`, `founding`, `pivot`, `crisis`, `funding`, `growth`, `exit`, `after` 가운데 하나다.
+`year`는 그 연도가 이야기나 장면 원문에 적혀 있을 때만 붙고, 아니면 `null`이다.
+
+## GET /api/viz/network
+
+```json
+{"built_at": "…",
+ "orgs": [{"id": "o-google", "name": {"ko": "구글", "en": "Google"}, "n": 40}],
+ "people": [{"id", "name", "company", "kind", "thumb"}],
+ "links": [{"org": "o-google", "person": "…", "rel": ["worked"]}]}
+```
+
+두 명 이상이 언급한 조직만 담는다. `rel`은 `founded`, `worked`, `invested`, `studied`, `acquired`(그 조직이 이 사람의 회사를 인수함), `backed`(그 조직이 이 사람의 회사에 투자하거나 액셀러레이팅함) 가운데 하나 이상이다.
+`name`의 한쪽 언어가 빈 문자열일 수 있다. 어느 프로필에도 쓰이지 않은 표기는 지우기 때문이다.
+
+`debates`, `journeys`, `network`는 `insights.json`이 없으면 `404 not_found`다.
+
+## 서버 구현 메모 (v5)
+
+- `insights.json`은 `insights_build.py`가 별도 작업 서버에서 만든다. 사람마다 LLM이 프로필 항목을 분류한다.
+  - 입장: 생각(B)이나 인용(Q) 하나를 근거로 달고 그 문장을 그대로 옮겨 적어야 한다. 원문에 없으면 버린다.
+    이어서 따로 판정을 한 번 더 받아 쪽이 다르거나 주제가 어긋나면 버린다.
+  - 이야기 연도: 그 숫자가 이야기나 장면 원문에 있어야 남긴다.
+  - 조직: 그 사람의 소개, 이야기, 회사명에 이름이 있어야 남긴다. 어느 프로필에도 쓰이지 않은 표기(번역해 지어낸 이름)는 지운다.
+- API는 시작할 때 `insights.json`을 읽고(최대 8MB) 다시 검증한다. 근거 위치(`ref`)는 요청 때 살아 있는 프로필 항목에 맞춰 풀고,
+  그 사람의 공개 영상이 아니면 뺀다. 비공개가 된 사람은 응답에 나오지 않는다.
+- 연결망에서는 한글명이나 영문명 중 하나라도 같으면 같은 조직으로 묶고, 표시 이름은 가장 많이 쓰인 표기로 정한다.

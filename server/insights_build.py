@@ -29,7 +29,7 @@ from eo_search.index import SearchIndex  # noqa: E402
 from eo_search.personas import PersonaRegistry  # noqa: E402
 from eo_search.viz import AXES, AXES_BY_ID, ORG_RELS, STAGE_IDS, YEAR_MAX, YEAR_MIN, _clean_person  # noqa: E402
 
-PROMPT_VERSION = 4
+PROMPT_VERSION = 5
 SCENE_CHARS = 700
 
 
@@ -41,11 +41,12 @@ SYSTEM = (
     "You read the interview profile of one founder/CEO/investor (from EO startup interviews) and "
     "classify what is ALREADY in it. You never add facts and you never stretch.\n"
     "Return JSON only:\n"
-    '{"stances": [{"axis": "<axis id>", "side": "left|right|both", "strength": 1|2, "item": "<item id>", '
+    '{"stances": [{"axis": "<axis id>", "side": "left|right|both", "strength": 1|2, "item": "<B or Q id>", '
     '"phrase": "<exact words copied from that item, 4-20 words>"}],\n'
     ' "stories": [{"item": "<S id>", "stage": "<stage>", "year": <int or null>}],\n'
     ' "orgs": [{"ko": "<Korean name or empty>", "en": "<English name or empty>", "rel": "founded|worked|invested|studied|acquired|backed"}]}\n'
-    "STANCES: an axis gets a stance ONLY if one item is directly ABOUT that axis's topic and plainly takes a side. "
+    "STANCES: an axis gets a stance ONLY if one B or Q item (an opinion, never an S story) is directly ABOUT that "
+    "axis's topic and plainly takes a side. Each axis lists what does NOT count; respect it. "
     "Read the LEFT and RIGHT text of the axis carefully and pick the side the item actually argues for; "
     "'both' only when the item explicitly says both matter. strength 2 = says it strongly, 1 = leans. "
     "Copy 'phrase' verbatim from the item text (same language, same words) so it can be checked. "
@@ -94,11 +95,34 @@ def build_input(index: SearchIndex, p) -> tuple[str, dict[str, dict], str]:
         if q.get("video_id") in vset:
             items[f"Q{i}"] = {"ref": f"q:{i}", "kind": "q", "q": q}
             lines.append(f"Q{i}: \"{q.get('text') or ''}\"")
-    org_text = " ".join([json.dumps(pr.get("bio") or {}, ensure_ascii=False)]
-                        + [json.dumps({k: s.get(k) for k in ("title", "summary")}, ensure_ascii=False)
-                           for s in pr.get("stories") or []]
-                        + [p.person["company"].get("ko") or "", p.person["company"].get("en") or ""])
-    return "\n".join(lines), items, org_text
+    return "\n".join(lines), items, org_source(p)
+
+
+def org_source(p) -> str:
+    """The person's own text an organization name has to appear in: bio, stories, company."""
+    pr = p.profile
+    return " ".join([json.dumps(pr.get("bio") or {}, ensure_ascii=False)]
+                    + [json.dumps({k: s.get(k) for k in ("title", "summary")}, ensure_ascii=False)
+                       for s in pr.get("stories") or []]
+                    + [p.person["company"].get("ko") or "", p.person["company"].get("en") or ""])
+
+
+def attest_orgs(people: dict[str, dict], corpus: str) -> int:
+    """Blank any org spelling that no profile anywhere uses (a translated guess such as an invented
+    English brand name); drop the org when neither spelling is left. Returns how many spellings went."""
+    low = corpus.casefold()
+    gone = 0
+    for rec in people.values():
+        kept = []
+        for o in rec["orgs"]:
+            for k in ("ko", "en"):
+                if o[k] and o[k].casefold() not in low:
+                    o[k] = ""
+                    gone += 1
+            if o["ko"] or o["en"]:
+                kept.append(o)
+        rec["orgs"] = kept
+    return gone
 
 
 def scene_text(index: SearchIndex, vid: str | None, start) -> str:
@@ -143,7 +167,8 @@ def check(obj, items: dict[str, dict], org_text: str) -> tuple[dict, dict]:
             strength = int(st.get("strength"))
         except (TypeError, ValueError):
             strength = 0
-        if aid not in AXES_BY_ID or item not in items or side not in ("left", "right", "both") \
+        if aid not in AXES_BY_ID or item not in items or item[:1] not in ("B", "Q") \
+                or side not in ("left", "right", "both") \
                 or strength not in (1, 2) or aid in stances or not phrase_in(st.get("phrase"), items[item]):
             dropped["stance"] += 1
             continue
@@ -211,17 +236,18 @@ async def ask(llm, user: str) -> dict | None:
 
 
 JUDGE = (
-    "You check one classification. Given a debate axis (LEFT vs RIGHT) and a short text from a founder "
-    "interview, answer which side the TEXT ITSELF argues for. Answer 'neither' if the text is about a "
-    "related but different topic, only tells a story without taking a side, or you would have to infer. "
-    "Reply with one word: left, right, both or neither."
+    "You check one classification strictly. Given a debate QUESTION (LEFT vs RIGHT, with what does NOT count) "
+    "and a short text from a founder interview, decide whether the TEXT ITSELF gives an opinion on exactly that "
+    "question, and if so which side. Answer 'neither' when the text is about a related but different topic "
+    "(anything under NOT), describes events without arguing, or when you would have to infer or stretch. "
+    "Most texts are 'neither'. Reply with one word: left, right, both or neither."
 )
 
 
 async def judge(llm, axis, text: str) -> str | None:
     from eo_search.llm import LLMError
 
-    user = f"AXIS: {axis.id}\nLEFT: {axis.left[1]}\nRIGHT: {axis.right[1]}\nTOPIC: {axis.hint}\n\nTEXT: {text}"
+    user = f"QUESTION: {axis.hint}\nLEFT: {axis.left[1]}\nRIGHT: {axis.right[1]}\n\nTEXT: {text}"
     for attempt in range(3):
         try:
             raw = await llm.complete([{"role": "system", "content": JUDGE}, {"role": "user", "content": user}],
@@ -314,6 +340,8 @@ async def run(args) -> int:
             continue
         if rec.get("prompt_version") == PROMPT_VERSION:
             out[p.id] = _clean_person(rec)
+    gone = attest_orgs(out, " ".join(org_source(p) for p in reg.all()))
+    log(f"org spellings found in no profile, blanked: {gone}")
     n_st = sum(len(r["stances"]) for r in out.values())
     n_dated = sum(1 for r in out.values() for e in r["stories"] if e["year"])
     n_org = sum(len(r["orgs"]) for r in out.values())

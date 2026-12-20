@@ -20,6 +20,7 @@ import logging
 import math
 import os
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -426,21 +427,29 @@ class Axis:
 
 AXES: tuple[Axis, ...] = (
     Axis("funding", ("투자를 받아 키운다", "Raise and scale"), ("투자 없이 버틴다", "Bootstrap"),
-         "raising outside money to grow fast vs growing on revenue / staying lean without investors"),
+         "raising outside money to grow fast vs growing on revenue / staying lean without investors. "
+         "NOT: policy or government funds for an industry, how investors pick startups, one fundraising anecdote"),
     Axis("speed", ("빨리 내고 고친다", "Ship fast"), ("제대로 만들고 낸다", "Get it right first"),
-         "launching quickly and iterating vs polishing / perfecting before launch"),
+         "launching quickly and iterating vs polishing / perfecting before launch. "
+         "NOT: working hard or fast in general, growth speed, failure as a life lesson without a product launch"),
     Axis("market", ("국내에서 먼저 이긴다", "Win at home first"), ("처음부터 해외로", "Global from day one"),
-         "proving the home (Korean) market first vs targeting global / US from the start"),
+         "proving the home (Korean) market first vs targeting global / US from the start. "
+         "NOT: Korea or an industry can lead the world, being an immigrant, overseas work experience"),
     Axis("focus", ("한 가지에 집중", "One thing only"), ("여러 갈래로 넓힌다", "Expand and diversify"),
-         "doing one product/market deeply vs expanding into many lines / pivots as options"),
+         "doing one product/market deeply vs expanding into many lines / pivots as options. "
+         "NOT: being a serial entrepreneur, time management, personal priorities"),
     Axis("decide", ("데이터와 숫자로", "Data first"), ("직관과 확신으로", "Gut and conviction"),
-         "deciding by metrics/experiments vs by intuition, vision, conviction"),
+         "deciding by metrics/experiments vs by intuition, vision, conviction. "
+         "NOT: grit, perseverance, dream size or belief in the mission, risk appetite, data as a product or market"),
     Axis("profit", ("성장이 먼저", "Growth first"), ("수익이 먼저", "Profit first"),
-         "growing users/revenue fast even while losing money vs being profitable / cash-flow positive early"),
+         "growing users/revenue fast even while losing money vs being profitable / cash-flow positive early. "
+         "NOT: mission over money as a motive, personal wealth, pricing tactics alone"),
     Axis("work", ("몰입해서 갈아 넣는다", "All-in intensity"), ("지속 가능하게 오래", "Sustainable pace"),
-         "extreme hours/total commitment vs rest, balance, mental health, long-term pace"),
+         "extreme hours/total commitment vs rest, balance, mental health, long-term pace. "
+         "NOT: courage, perseverance, loving your work, going full-time instead of a side project"),
     Axis("solo", ("혼자서라도 시작", "Start alone if needed"), ("공동창업이 기본", "Co-founders are a must"),
-         "solo founding is fine vs strong belief in co-founders / founding teams"),
+         "solo founding is fine vs strong belief in co-founders / founding teams. "
+         "NOT: the team matters, hiring, culture, conflicts with a co-founder, working with others in general"),
 )
 AXES_BY_ID = {a.id: a for a in AXES}
 
@@ -521,7 +530,8 @@ class Insights:
             text = dict(it.get("title") or {})
         else:
             text = dict(it.get("text") or {})
-        return {"ref": ref, "kind": key[:-1], "text": text, "video_id": vid, "start": float(it.get("start") or 0)}
+        kind = {"beliefs": "belief", "stories": "story", "quotes": "quote"}[key]
+        return {"ref": ref, "kind": kind, "text": text, "video_id": vid, "start": float(it.get("start") or 0)}
 
     @staticmethod
     def _who(p) -> dict:
@@ -568,22 +578,43 @@ class Insights:
                 "people": people}
 
     def network(self, registry, min_people: int = 2) -> dict:
-        orgs: dict[str, dict] = {}
+        # One organization = every spelling joined by any mention (ko 토스 + en Toss, en Toss + ko 토스).
+        parent: dict[str, str] = {}
+
+        def find(x: str) -> str:
+            while parent.setdefault(x, x) != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        mentions = []
         for pid, rec in self.people.items():
-            p = registry.get(pid)
-            if p is None:
+            if registry.get(pid) is None:
                 continue
             for o in rec["orgs"]:
-                k = org_key(o["en"] or o["ko"])
-                if not k:
+                keys = [k for k in (org_key(o["en"]), org_key(o["ko"])) if k]
+                if not keys:
                     continue
-                cur = orgs.setdefault(k, {"id": f"o-{k[:40]}", "name": {"ko": o["ko"], "en": o["en"]}, "links": {}})
-                if not cur["name"]["ko"] and o["ko"]:
-                    cur["name"]["ko"] = o["ko"]
-                if not cur["name"]["en"] and o["en"]:
-                    cur["name"]["en"] = o["en"]
-                cur["links"].setdefault(pid, set()).add(o["rel"])
-        hubs = [o for o in orgs.values() if len(o["links"]) >= min_people]
+                for k in keys[1:]:
+                    ra, rb = find(keys[0]), find(k)
+                    if ra != rb:
+                        parent[max(ra, rb)] = min(ra, rb)
+                mentions.append((pid, o, keys[0]))
+        groups: dict[str, dict] = {}
+        for pid, o, k in mentions:
+            g = groups.setdefault(find(k), {"keys": Counter(), "ko": Counter(), "en": Counter(), "links": {}})
+            g["keys"][k] += 1
+            for lang in ("ko", "en"):
+                if o[lang]:
+                    g[lang][o[lang]] += 1
+            g["links"].setdefault(pid, set()).add(o["rel"])
+
+        def top(c: Counter) -> str:
+            return min(c.items(), key=lambda kv: (-kv[1], kv[0]))[0] if c else ""
+
+        orgs = [{"id": f"o-{top(g['keys'])[:40]}", "name": {"ko": top(g["ko"]), "en": top(g["en"])},
+                 "links": g["links"]} for g in groups.values()]
+        hubs = [o for o in orgs if len(o["links"]) >= min_people]
         hubs.sort(key=lambda o: (-len(o["links"]), o["id"]))
         people_ids = sorted({pid for o in hubs for pid in o["links"]})
         return {

@@ -202,9 +202,11 @@ export function createPeopleViz(deps) {
         el('blockquote', { class: 'dbt-quote', lang: p.ev.kind === 'quote' ? langOf(p.ev.channel) : null, text: pk(p.ev.text) }),
         personLinks(p, p.ev));
     };
+    // Nobody on this axis said "both": leave the middle column out instead of drawing an empty lane.
+    const sides = people.some((p) => p.pos === 0) ? SIDES : SIDES.filter((pos) => pos !== 0);
     let body;
     if (s.list) {
-      body = el('div', { class: 'dbt-cols is-list' }, ...SIDES.map((pos) => {
+      body = el('div', { class: 'dbt-cols is-list' }, ...sides.map((pos) => {
         const here = people.filter((p) => p.pos === pos);
         return el('div', { class: 'dbt-col' },
           el('h4', { class: 'dbt-col-h', text: `${sideLabel(a, pos)} (${here.length})` }),
@@ -213,8 +215,8 @@ export function createPeopleViz(deps) {
             pk(p.company) ? el('span', { class: 'dbt-co', text: ` · ${pk(p.company)}` }) : null))) : el('p', { class: 'cmp-none', text: '—' }));
       }));
     } else {
-      body = el('div', { class: 'dbt-track', role: 'group', 'aria-labelledby': hid },
-        ...SIDES.map((pos) => {
+      body = el('div', { class: `dbt-track${sides.length < SIDES.length ? ' no-mid' : ''}`, role: 'group', 'aria-labelledby': hid },
+        ...sides.map((pos) => {
           const here = people.filter((p) => p.pos === pos);
           return el('div', { class: `dbt-col pos-${pos + 2}` },
             el('span', { class: 'dbt-col-h', 'aria-hidden': 'true', text: t(pos === 0 ? 'dbtBothShort' : Math.abs(pos) === 2 ? 'dbtStrongShort' : 'dbtLeanShort') }),

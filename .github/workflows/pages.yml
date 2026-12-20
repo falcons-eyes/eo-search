@@ -66,6 +66,34 @@ jobs:
             exit 1
           fi
 
+      # Stamp every module URL with this commit, so a fresh page never mixes old and new
+      # modules from the browser cache (Pages serves everything with a 10 minute max-age).
+      - name: Version module and stylesheet URLs
+        run: |
+          set -euo pipefail
+          python3 - "${GITHUB_SHA::10}" <<'PY'
+          import pathlib, re, sys
+          v = sys.argv[1]
+          spec = re.compile(r"(['\"])(\./[A-Za-z0-9._-]+\.js)\1")
+          n = 0
+          for f in pathlib.Path("web").glob("*.js"):
+              if f.name == "config.js":
+                  continue
+              src = f.read_text(encoding="utf-8")
+              out, k = spec.subn(lambda m: f"{m.group(1)}{m.group(2)}?v={v}{m.group(1)}", src)
+              if k:
+                  f.write_text(out, encoding="utf-8")
+                  n += k
+          page = pathlib.Path("web/index.html")
+          html = page.read_text(encoding="utf-8")
+          html, k1 = re.subn(r'src="app\.js"', f'src="app.js?v={v}"', html, count=1)
+          html, k2 = re.subn(r'href="styles\.css"', f'href="styles.css?v={v}"', html, count=1)
+          if not (k1 and k2):
+              sys.exit("app.js or styles.css reference not found in web/index.html")
+          page.write_text(html, encoding="utf-8")
+          print(f"versioned {n} module specifiers")
+          PY
+
       - uses: actions/configure-pages@v5
 
       - uses: actions/upload-pages-artifact@v3
